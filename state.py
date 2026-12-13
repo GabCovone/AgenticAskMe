@@ -160,8 +160,9 @@ def invoke_structured_json(
     except TypeError:
         # Mock or custom Runnable that does not accept extra kwargs
         response_msg = llm.invoke(messages)
-    except Exception:
+    except Exception as e:
         # Fallback if backend rejects schema grammar
+        print(f"   [JSON SCHEMA WARNING] Fallback senza response_format ({schema_cls.__name__}): {e}")
         response_msg = llm.invoke(messages)
 
     raw_content = getattr(response_msg, "content", str(response_msg)) or ""

@@ -104,30 +104,44 @@ def _has_valid_evidence(context: str) -> bool:
 
 
 def _text_fallback_decision(content_resp: str, evaluating_final_synthesis: bool) -> Optional[ValidatorDecision]:
-    """Safe text fallback if a non-GBNF mock/custom LLM returns plain text."""
-    # Remove schema field names so 'is_query_answered' never false-matches 'answered'
-    sanitized = re.sub(r"is_query_answered|is_context_relevant|query_complexity|next_action", "", content_resp.lower())
-    if "route_to_refinement" in content_resp.lower() or "to refinement" in sanitized:
+    """Safe text fallback if a non-GBNF mock/custom LLM returns plain or truncated text."""
+    low = content_resp.lower()
+    # 1. Estrai prima l'eventuale valore esplicito nei campi JSON (anche se il JSON è stato troncato)
+    m_act = re.search(r'"next_action"\s*:\s*"(route_to_refinement|route_to_planning|finish)"', low)
+    m_cat = re.search(
+        r'"query_complexity"\s*:\s*"(comparative_two_entities|telegraphic_keywords|noisy_or_ambiguous|bridge_or_factual|already_refined)"',
+        low,
+    )
+    act_found = m_act.group(1) if m_act else None
+    cat_found = m_cat.group(1) if m_cat else None
+
+    # 2. Altrimenti scegli l'ultima occorrenza esplicita dell'azione nel testo (evita falsi positivi da "do NOT route_to_refinement")
+    if not act_found:
+        matches = list(re.finditer(r'\b(route_to_refinement|route_to_planning|finish)\b', low))
+        if matches:
+            act_found = matches[-1].group(1)
+
+    if act_found == "route_to_refinement":
         return ValidatorDecision(
-            reflection="Text fallback indicates query decomposition/refinement.",
+            reflection="Text fallback indicates query refinement.",
             reasoning="Extracted refinement routing intent.",
-            query_complexity="comparative_two_entities",
+            query_complexity=cat_found if cat_found in REFINEMENT_CATEGORIES else "comparative_two_entities",
             is_context_relevant=False,
             is_query_answered=False,
             feedback="Refine query before retrieval.",
             next_action="route_to_refinement",
         )
-    if "route_to_planning" in content_resp.lower() or "to planning" in sanitized:
+    if act_found == "route_to_planning":
         return ValidatorDecision(
             reflection="Text fallback indicates retrieval planning.",
             reasoning="Extracted planning routing intent.",
-            query_complexity="bridge_or_factual",
+            query_complexity=cat_found or "bridge_or_factual",
             is_context_relevant=False,
             is_query_answered=False,
             feedback="Retrieve factual evidence.",
             next_action="route_to_planning",
         )
-    if evaluating_final_synthesis and re.search(r'\b"finish"\b|\bfinish\b', content_resp.lower()):
+    if evaluating_final_synthesis and act_found == "finish":
         return ValidatorDecision(
             reflection="Text fallback indicates synthesis evaluation completed.",
             reasoning="Extracted finish intent during final synthesis check.",
@@ -359,7 +373,7 @@ Verify strict factual support and issue your ValidatorDecision JSON."""
                 decision_obj.is_query_answered = False
                 decision_obj.feedback = f"Answer '{ans_stripped}' only repeats words already in the question. Perform Hop 2 search to find the specific missing entity/location."
                 act = "route_to_planning"
-            elif is_polar_ans and not missing_ents and has_evidence and (decision_obj.next_action == "finish" or decision_obj.is_query_answered):
+            elif is_polar_ans and not missing_ents and has_evidence and decision_obj.is_query_answered and decision_obj.next_action == "finish":
                 print(f"      [SELF-RAG GROUNDING CHECK] Risposta polare verificata con evidenze presenti per entrambe le entità.")
                 decision_obj.is_query_answered = True
                 decision_obj.is_context_relevant = True

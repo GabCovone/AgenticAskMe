@@ -27,80 +27,292 @@ def normalize_qa_text(s: str) -> str:
     return white_space_fix(remove_articles(remove_punc(s.lower())))
 
 
+def compute_rouge_l(prediction: str, ground_truth: str, beta: float = 1.2) -> float:
+    """ROUGE-L ufficiale (F-measure su LCS, beta=1.2 come in MS MARCO QnA)."""
+    x = normalize_qa_text(prediction).split()
+    y = normalize_qa_text(ground_truth).split()
+    if not x or not y:
+        return 0.0
+    dp = [[0] * (len(y) + 1) for _ in range(len(x) + 1)]
+    for i in range(1, len(x) + 1):
+        for j in range(1, len(y) + 1):
+            dp[i][j] = dp[i - 1][j - 1] + 1 if x[i - 1] == y[j - 1] else max(dp[i - 1][j], dp[i][j - 1])
+    lcs = dp[-1][-1]
+    if lcs == 0:
+        return 0.0
+    prec, rec = lcs / len(x), lcs / len(y)
+    return ((1.0 + beta ** 2) * prec * rec) / (rec + (beta ** 2) * prec)
+
+
+def _extract_normalized_numbers(text: str) -> List[str]:
+    """Estrae numeri normalizzati (es. '3,677' -> '3677', '$15,000' -> '15000')."""
+    if not text:
+        return []
+    cleaned = re.sub(r"(?<=\d),(?=\d)", "", text)
+    return re.findall(r"\b\d+(?:\.\d+)?\b", cleaned)
+
+
+def _is_refusal_answer(prediction: str) -> bool:
+    p = (prediction or "").strip().lower()
+    if not p or p == "error":
+        return True
+    refusals = (
+        "unable to determine", "i do not have enough information", "not enough information",
+        "cannot determine", "cannot be determined", "no evidence", "fallback:",
+    )
+    return any(r in p for r in refusals)
+
+
 def compute_qa_metrics(prediction: str, ground_truth: str, question: str = "") -> Dict[str, float]:
     """
-    Calcola le metriche ufficiali di Question Answering per HotpotQA:
-    - Exact Match (EM)
-    - Token-level Precision & Recall
-    - Token-level Macro F1
-    - Grounded Accuracy (Substring / Entity Match)
+    Calcola le metriche ufficiali di Question Answering (HotpotQA / SQuAD / MS MARCO):
+    - Exact Match (EM): accordo esatto normalizzato o span containment a confine di parola
+    - Token-level Precision, Recall e Macro F1 (standard SQuAD/HotpotQA)
+    - ROUGE-L (standard MS MARCO)
+    - Lexical Accuracy: corrigge i 3 casi critici (polari, quantita' numeriche, falsi positivi da parole della domanda)
     """
     norm_g = normalize_qa_text(ground_truth)
     norm_p = normalize_qa_text(prediction)
 
-    # 1. Domande polari (Yes / No)
-    if norm_g in ["yes", "no"]:
+    # 1. Domande polari (Yes / No): verifica il verdetto iniziale (non boccia 'yes, there is no difference')
+    if norm_g in ("yes", "no"):
         opp = "no" if norm_g == "yes" else "yes"
         p_words = norm_p.split()
-        is_polar_match = (norm_g in p_words) and (opp not in p_words)
+        is_polar_match = bool(p_words) and (
+            p_words[0] == norm_g or (norm_g in p_words and opp not in p_words)
+        )
         score = 1.0 if is_polar_match else 0.0
         return {
             "exact_match": score,
             "f1": score,
             "precision": score,
             "recall": score,
-            "accuracy": score
+            "rouge_l": score,
+            "accuracy": score,
         }
 
-    # 2. Domande con risposta entità / numerica
+    # 2. Domande con risposta entita' / numerica / descrittiva
     g_tokens = norm_g.split()
     p_tokens = norm_p.split()
 
-    if not g_tokens or not p_tokens:
+    if not g_tokens or not p_tokens or _is_refusal_answer(prediction):
         return {
             "exact_match": 0.0,
             "f1": 0.0,
             "precision": 0.0,
             "recall": 0.0,
-            "accuracy": 0.0
+            "rouge_l": 0.0,
+            "accuracy": 0.0,
         }
 
     common = collections.Counter(g_tokens) & collections.Counter(p_tokens)
     num_same = sum(common.values())
 
     if num_same == 0:
-        prec = 0.0
-        rec = 0.0
-        f1 = 0.0
+        prec, rec, f1 = 0.0, 0.0, 0.0
     else:
         prec = 1.0 * num_same / len(p_tokens)
         rec = 1.0 * num_same / len(g_tokens)
         f1 = (2.0 * prec * rec) / (prec + rec)
 
-    # Exact Match: uguaglianza normalizzata o contenimento esatto della stringa canonica
-    em = 1.0 if (norm_g == norm_p or norm_g in norm_p) else 0.0
+    rl = compute_rouge_l(prediction, ground_truth)
 
-    # Grounded Accuracy
     before_than = (
         prediction.split(" than ")[0]
         if (" or " in question.lower() and " than " in prediction.lower())
         else prediction
     )
-    exact_sub = bool(
-        re.search(
-            rf"(?<!\w){re.escape(ground_truth.strip().lower())}(?!\w)",
-            before_than.lower(),
-        )
+    norm_before = normalize_qa_text(before_than)
+    exact_sub = (norm_g == norm_before) or bool(
+        re.search(rf"(?<!\w){re.escape(norm_g)}(?!\w)", norm_before)
     )
-    acc = 1.0 if (exact_sub or f1 >= 0.5) else 0.0
+    em = 1.0 if exact_sub else 0.0
+
+    # Match numerico pulito: se la gold e' una quantita' (es. '3,677 seated' vs 'The arena can seat 3,677 people.'),
+    # accetta quando tutti i numeri della gold compaiono nella predizione senza altri numeri contrastanti.
+    g_nums = _extract_normalized_numbers(ground_truth)
+    p_nums = _extract_normalized_numbers(before_than)
+    numeric_match = bool(g_nums) and all(n in p_nums for n in g_nums) and len(set(p_nums)) == len(set(g_nums))
+
+    # Evita falsi positivi da eco della domanda (es. 'Manhattan, New York City' vs 'Greenwich Village, New York City'
+    # quando 'New York City' era gia' nella domanda e la parte nuova 'Greenwich Village' manca del tutto)
+    q_tokens = set(normalize_qa_text(question).split()) if question else set()
+    novel_gold = [t for t in g_tokens if t not in q_tokens]
+    has_novel_match = (not novel_gold) or any(t in p_tokens for t in novel_gold)
+    f1_match = (f1 >= 0.5) and has_novel_match
+
+    acc = 1.0 if (exact_sub or numeric_match or f1_match) else 0.0
 
     return {
         "exact_match": em,
         "f1": f1,
         "precision": prec,
         "recall": rec,
-        "accuracy": acc
+        "rouge_l": rl,
+        "accuracy": acc,
     }
+
+
+def evaluate_with_llm_judge(
+    llm: Any,
+    question: str,
+    prediction: str,
+    gold_answers: List[str],
+    lexical_fallback: bool = False,
+) -> Tuple[bool, str]:
+    """
+    LLM-as-a-Judge per equivalenza semantica (prassi standard in valutazione RAG generativa):
+    - Fast-path deterministico per rifiuti, risposte polari yes/no ed exact match (0 chiamate LLM).
+    - Negli altri casi invoca l'LLM a temperatura 0.0 con schema JSON GBNF `JudgeVerdict`.
+    Restituisce `(is_equivalent, judge_reasoning)`.
+    """
+    golds = [g.strip() for g in (gold_answers or []) if isinstance(g, str) and g.strip()]
+    if not golds:
+        return bool(lexical_fallback), "No gold answer provided."
+    if _is_refusal_answer(prediction):
+        return False, "Fast-path: empty or refusal prediction."
+
+    norm_p = normalize_qa_text(prediction)
+    p_words = norm_p.split()
+
+    # Fast-path 1: domande polari (yes / no)
+    norm_golds = [normalize_qa_text(g) for g in golds]
+    if all(ng in ("yes", "no") for ng in norm_golds):
+        for ng in norm_golds:
+            opp = "no" if ng == "yes" else "yes"
+            if p_words and (p_words[0] == ng or (ng in p_words and opp not in p_words)):
+                return True, f"Fast-path polar match ('{ng}')."
+        return False, f"Fast-path polar mismatch (expected {norm_golds[0]})."
+
+    # Fast-path 2: exact normalized match
+    if any(norm_p == ng for ng in norm_golds if ng):
+        return True, "Fast-path exact normalized match."
+
+    if llm is None:
+        return bool(lexical_fallback), "Lexical fallback (no LLM judge provided)."
+
+    from pydantic import BaseModel, Field
+    from langchain_core.messages import SystemMessage, HumanMessage
+    from state import invoke_structured_json
+
+    class JudgeVerdict(BaseModel):
+        reasoning: str = Field(
+            description="Concise 1-sentence factual comparison between Predicted Answer and Gold Answer(s)."
+        )
+        is_equivalent: bool = Field(
+            description="True ONLY if Predicted Answer expresses the same core factual answer as at least one Gold Answer; False if wrong entity, wrong/less-specific neighborhood or title, or contradicted."
+        )
+
+    judge_system = (
+        "You are a strict, impartial Question Answering Evaluation Judge.\n"
+        "Decide whether the PREDICTED ANSWER is semantically equivalent to at least one GOLD ANSWER for the given QUESTION.\n\n"
+        "RULES:\n"
+        "1. Mark is_equivalent=true if the predicted answer conveys the exact same factual answer as a gold answer, "
+        "even with different wording, full-sentence phrasing, unit formatting, or extra true context "
+        "(e.g. 'The arena can seat 3,677 people.' vs '3,677 seated' -> true; 'about $15,000/yr' vs 'Approximately $15,000 per year.' -> true).\n"
+        "2. Mark is_equivalent=false if the predicted answer names a different entity, person, role/title, or number, "
+        "contradicts the gold answer, or gives only a broader/different location when the gold requires a specific neighborhood or place "
+        "(e.g. 'Manhattan, New York City' when gold is 'Greenwich Village, New York City' -> false).\n"
+        "3. Return a single JSON object strictly matching the JudgeVerdict schema."
+    )
+    gold_block = "\n".join(f"- {g}" for g in golds[:6])
+    judge_user = (
+        f"QUESTION: {question}\n\n"
+        f"GOLD ANSWER(S):\n{gold_block}\n\n"
+        f"PREDICTED ANSWER:\n{prediction}\n\n"
+        f"Issue your JudgeVerdict JSON."
+    )
+
+    prev_temp = getattr(llm, "temperature", None)
+    try:
+        if prev_temp is not None:
+            try:
+                llm.temperature = 0.0
+            except Exception:
+                pass
+        verdict, _ = invoke_structured_json(
+            llm,
+            JudgeVerdict,
+            [SystemMessage(content=judge_system), HumanMessage(content=judge_user)],
+        )
+        if verdict is not None:
+            return bool(verdict.is_equivalent), (verdict.reasoning or "").strip()
+    except Exception as e:
+        return bool(lexical_fallback), f"Judge error fallback: {e}"
+    finally:
+        if prev_temp is not None:
+            try:
+                llm.temperature = prev_temp
+            except Exception:
+                pass
+
+    return bool(lexical_fallback), "Judge JSON fallback -> lexical match."
+
+
+def evaluate_qa_multi(
+    question: str,
+    prediction: str,
+    gold_answers: List[str],
+    context: str = "",
+    llm_judge: Any = None,
+    rouge_threshold: Optional[float] = None,
+) -> Dict[str, Any]:
+    """
+    Valutatore unificato per HotpotQA, AmbigNQ e MS MARCO:
+    - Calcola le metriche lessicali ufficiali (EM, F1, Precision, Recall, ROUGE-L, Hit, Lexical Accuracy)
+      prendendo il miglior match tra tutte le gold valide.
+    - Se `llm_judge` e' fornito, calcola `is_correct` tramite LLM-as-a-Judge (Semantic Equivalence),
+      altrimenti usa `lexical_accuracy`.
+    """
+    golds = [g.strip() for g in (gold_answers or []) if isinstance(g, str) and g.strip()]
+    best: Dict[str, Any] = {
+        "em": 0.0, "f1": 0.0, "precision": 0.0, "recall": 0.0,
+        "rouge_l": 0.0, "hit": 0.0, "ctx_recall": 0.0,
+        "lexical_accuracy": 0.0, "best_gold": golds[0] if golds else "",
+    }
+    norm_ctx = normalize_qa_text(context)
+    ctx_tokens = set(norm_ctx.split())
+    best_f1 = -1.0
+
+    for g in golds:
+        ng = normalize_qa_text(g)
+        if not ng:
+            continue
+        m = compute_qa_metrics(prediction, g, question=question)
+        g_toks = ng.split()
+        if ng in ("yes", "no"):
+            hit = 1.0 if len(norm_ctx) >= 40 else 0.0
+        else:
+            hit = 1.0 if (norm_ctx and re.search(rf"(?<!\w){re.escape(ng)}(?!\w)", norm_ctx)) else 0.0
+        ctx_rec = sum(t in ctx_tokens for t in g_toks) / len(g_toks) if g_toks else 0.0
+        lex_ok = m["accuracy"]
+        if rouge_threshold is not None and m["rouge_l"] >= rouge_threshold:
+            lex_ok = 1.0
+        cand = {
+            "em": m["exact_match"], "f1": m["f1"], "precision": m["precision"],
+            "recall": m["recall"], "rouge_l": m["rouge_l"], "hit": hit,
+            "ctx_recall": ctx_rec, "lexical_accuracy": lex_ok,
+        }
+        for k, v in cand.items():
+            if v > best[k]:
+                best[k] = v
+        if m["f1"] > best_f1:
+            best_f1 = m["f1"]
+            best["best_gold"] = g
+
+    if llm_judge is not None:
+        is_eq, j_reason = evaluate_with_llm_judge(
+            llm_judge, question, prediction, golds, lexical_fallback=bool(best["lexical_accuracy"] >= 1.0)
+        )
+        best["is_correct"] = bool(is_eq)
+        best["accuracy"] = 1.0 if is_eq else 0.0
+        best["judge_reasoning"] = j_reason
+    else:
+        best["is_correct"] = bool(best["lexical_accuracy"] >= 1.0)
+        best["accuracy"] = best["lexical_accuracy"]
+        best["judge_reasoning"] = "Lexical evaluation only."
+
+    return best
 
 
 def init_history_db(db_path: Optional[str] = None) -> None:
@@ -125,6 +337,8 @@ def init_history_db(db_path: Optional[str] = None) -> None:
             exact_match REAL,
             rouge_l REAL,
             hit REAL,
+            lexical_accuracy REAL,
+            judge_reasoning TEXT,
             num_refinement INTEGER DEFAULT 0,
             num_planning INTEGER DEFAULT 0,
             refiner_tools TEXT,
@@ -143,6 +357,8 @@ def init_history_db(db_path: Optional[str] = None) -> None:
         ("benchmark_name", "TEXT DEFAULT 'HOTPOTQA'"),
         ("rouge_l", "REAL"),
         ("hit", "REAL"),
+        ("lexical_accuracy", "REAL"),
+        ("judge_reasoning", "TEXT"),
         ("refiner_tools", "TEXT"),
     ]
     for col_name, col_def in migrations:
@@ -173,6 +389,8 @@ def log_query_run(
     benchmark_name: str = "HOTPOTQA",
     rouge_l: Optional[float] = None,
     hit: Optional[float] = None,
+    lexical_accuracy: Optional[float] = None,
+    judge_reasoning: str = "",
     refiner_tools: Any = "",
     db_path: Optional[str] = None,
 ) -> int:
@@ -216,14 +434,16 @@ def log_query_run(
         INSERT INTO query_runs (
             timestamp, system_mode, benchmark_name, query, gold_answer, final_answer, is_correct,
             accuracy, f1_score, precision, recall, exact_match, rouge_l, hit,
+            lexical_accuracy, judge_reasoning,
             num_refinement, num_planning, refiner_tools, steps_trace, reasoning,
             retrieved_context, feedback_history, execution_time_sec
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     """, (
         ts, mode_clean, bench_clean, query, gold_answer, final_answer,
         1 if is_correct else 0 if is_correct is not None else None,
         accuracy if accuracy is not None else (1.0 if is_correct else 0.0 if is_correct is not None else None),
         f1, precision, recall, em, rouge_l, hit,
+        lexical_accuracy, str(judge_reasoning or ""),
         num_refinement, num_planning, tools_str, steps_str, reasoning,
         retrieved_context, fb_str, execution_time_sec
     ))
@@ -301,7 +521,8 @@ def get_history_stats(mode: Optional[str] = None, benchmark: Optional[str] = Non
             AVG(num_refinement) as avg_refinement,
             AVG(num_planning) as avg_planning,
             AVG(rouge_l) as mean_rouge_l,
-            AVG(hit) as mean_hit
+            AVG(hit) as mean_hit,
+            AVG(lexical_accuracy) as mean_lexical_accuracy
         FROM query_runs
         {where_clause}
     """, tuple(params))
@@ -311,6 +532,7 @@ def get_history_stats(mode: Optional[str] = None, benchmark: Optional[str] = Non
         return {
             "total_runs": 0,
             "mean_accuracy": 0.0,
+            "mean_lexical_accuracy": 0.0,
             "mean_f1": 0.0,
             "mean_em": 0.0,
             "mean_precision": 0.0,
@@ -331,6 +553,7 @@ def get_history_stats(mode: Optional[str] = None, benchmark: Optional[str] = Non
         "avg_planning": round(row[7] or 0.0, 2),
         "mean_rouge_l": (row[8] or 0.0) * 100,
         "mean_hit": (row[9] or 0.0) * 100,
+        "mean_lexical_accuracy": (row[10] * 100) if row[10] is not None else (row[1] or 0.0) * 100,
     }
 
 
@@ -433,6 +656,8 @@ def seed_benchmark_runs(force_reseed: bool = False, db_path: Optional[str] = Non
                 benchmark_name=r.get("benchmark_name", "HOTPOTQA"),
                 rouge_l=r.get("rouge_l"),
                 hit=r.get("hit"),
+                lexical_accuracy=r.get("lexical_accuracy"),
+                judge_reasoning=r.get("judge_reasoning", ""),
                 refiner_tools=r.get("refiner_tools", ""),
                 db_path=db_path
             )
