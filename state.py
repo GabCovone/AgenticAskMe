@@ -132,10 +132,11 @@ def invoke_structured_json(
     llm: Any,
     schema_cls: Type[T],
     messages: List[Any],
+    temperature: Optional[float] = None,
 ) -> tuple[Optional[T], str]:
     """
     Invokes `llm` with deterministic GBNF JSON Schema grammar enforcement (`response_format`)
-    when supported by ChatLlamaCpp, with transparent fallback for generic/mock LLMs.
+    when supported by ChatLlamaCpp or LlamaServerChatClient, with transparent fallback for generic/mock LLMs.
     Returns `(validated_model_or_None, raw_content_str)`.
     """
     json_schema = schema_cls.model_json_schema()
@@ -148,18 +149,24 @@ def invoke_structured_json(
         except Exception:
             pass
 
-    # 1. Primary path: GBNF grammar-constrained JSON generation in llama-cpp-python
+    invoke_kwargs: Dict[str, Any] = {
+        "response_format": {
+            "type": "json_object",
+            "schema": json_schema,
+        },
+    }
+    if temperature is not None:
+        invoke_kwargs["temperature"] = temperature
+
+    # 1. Primary path: GBNF grammar-constrained JSON generation in llama.cpp / llama-server
     try:
-        response_msg = llm.invoke(
-            messages,
-            response_format={
-                "type": "json_object",
-                "schema": json_schema,
-            },
-        )
+        response_msg = llm.invoke(messages, **invoke_kwargs)
     except TypeError:
-        # Mock or custom Runnable that does not accept extra kwargs
-        response_msg = llm.invoke(messages)
+        # Retry without temperature kwarg (e.g. ChatLlamaCpp), then bare invoke (mocks)
+        try:
+            response_msg = llm.invoke(messages, response_format=invoke_kwargs["response_format"])
+        except TypeError:
+            response_msg = llm.invoke(messages)
     except Exception as e:
         # Fallback if backend rejects schema grammar
         print(f"   [JSON SCHEMA WARNING] Fallback senza response_format ({schema_cls.__name__}): {e}")

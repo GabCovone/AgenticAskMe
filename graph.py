@@ -130,19 +130,104 @@ def _preload_cuda_libraries():
     elif sys.platform.startswith("linux"):
         print("[INIT WARNING] Nessuna libreria driver CUDA (libcuda.so.1) trovata. Se sei su Google Colab, assicurati che il tipo di runtime sia impostato su 'T4 GPU' (Runtime -> Cambia tipo di runtime).")
 
-def get_llama_model(model_path: Optional[str] = None, temperature: float = DEFAULT_TEMPERATURE):
-    """
-    Inizializza e restituisce un'istanza singleton del modello LLM.
-    Configurato con temperature=0.3 per bilanciare creatività nel refinement e precisione nel JSON parsing.
-    Verifica l'integrità del file GGUF prima del caricamento (riscarica se incompleto o corrotto).
-    """
-    global _cached_llm
-    if _cached_llm is not None:
-        return _cached_llm
-        
-    _preload_cuda_libraries()
+_llama_server_proc = None
 
-    # Cerca il file in percorsi noti e ne verifica l'integrità
+
+class LlamaServerChatClient:
+    """
+    Client HTTP thread-safe (zero dipendenze esterne) per `llama-server` di llama.cpp
+    con supporto nativo a Continuous Batching (`-cb -np N`), Prefix Caching e
+    JSON Schema GBNF (`response_format`). Compatibile con `.invoke(...)` di LangChain.
+    """
+    is_thread_safe_http = True
+
+    def __init__(
+        self,
+        base_url: str = "http://127.0.0.1:8000/v1",
+        temperature: float = DEFAULT_TEMPERATURE,
+        max_tokens: int = 512,
+        repeat_penalty: float = 1.05,
+        timeout: int = 180,
+    ):
+        self.base_url = base_url.rstrip("/")
+        self.temperature = temperature
+        self.max_tokens = max_tokens
+        self.repeat_penalty = repeat_penalty
+        self.timeout = timeout
+
+    def _to_openai_messages(self, messages) -> List[dict]:
+        from langchain_core.messages import SystemMessage, HumanMessage, AIMessage, ToolMessage
+        out = []
+        for m in messages:
+            if isinstance(m, dict):
+                out.append(m)
+            elif isinstance(m, SystemMessage):
+                out.append({"role": "system", "content": str(m.content)})
+            elif isinstance(m, HumanMessage):
+                out.append({"role": "user", "content": str(m.content)})
+            elif isinstance(m, AIMessage):
+                out.append({"role": "assistant", "content": str(m.content)})
+            elif isinstance(m, ToolMessage):
+                out.append({"role": "user", "content": str(m.content)})
+            else:
+                out.append({"role": "user", "content": str(getattr(m, "content", m))})
+        return out
+
+    def invoke(self, messages, response_format=None, temperature: Optional[float] = None, max_tokens: Optional[int] = None, **kwargs):
+        import json
+        import urllib.request
+        from langchain_core.messages import AIMessage
+
+        payload = {
+            "model": "local-gguf",
+            "messages": self._to_openai_messages(messages),
+            "temperature": self.temperature if temperature is None else temperature,
+            "max_tokens": self.max_tokens if max_tokens is None else max_tokens,
+            "repeat_penalty": self.repeat_penalty,
+            "stream": False,
+        }
+        if response_format:
+            if isinstance(response_format, dict) and "schema" in response_format:
+                schema = response_format["schema"]
+                payload["response_format"] = {
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": schema.get("title", "StructuredOutput"),
+                        "strict": True,
+                        "schema": schema,
+                    },
+                }
+            else:
+                payload["response_format"] = response_format
+
+        req = urllib.request.Request(
+            f"{self.base_url}/chat/completions",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        content = data["choices"][0]["message"].get("content", "") or ""
+        return AIMessage(content=content)
+
+
+def _check_server_health(port: int = 8000, timeout: float = 1.5) -> bool:
+    import urllib.request
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=timeout) as resp:
+            return resp.status == 200
+    except Exception:
+        return False
+
+
+def is_continuous_batching_active(port: int = 8000) -> bool:
+    """Restituisce True se `llama-server` con continuous batching è attivo."""
+    return bool(os.getenv("LLAMA_SERVER_URL")) or _check_server_health(port=port)
+
+
+def ensure_model_file(model_path: Optional[str] = None) -> str:
+    """Trova o scarica da HuggingFace il file GGUF verificandone l'integrità."""
     candidate_paths = [
         model_path,
         LOCAL_PATH,
@@ -150,11 +235,11 @@ def get_llama_model(model_path: Optional[str] = None, temperature: float = DEFAU
         os.path.join(os.getcwd(), "models", DEFAULT_FILENAME),
         os.path.join("/content", "models", DEFAULT_FILENAME),
         os.path.join("/content", "AgenticAskMe", "models", DEFAULT_FILENAME),
-        f"./models/{DEFAULT_FILENAME}"
+        f"./models/{DEFAULT_FILENAME}",
     ]
-    
+
     valid_target_path = None
-    MIN_VALID_SIZE = 5 * 1024 * 1024 * 1024  # Almeno 5 GB per Mistral-Nemo-Q5 (pesa ~8.7 GB)
+    MIN_VALID_SIZE = 5 * 1024 * 1024 * 1024  # Almeno 5 GB per Mistral-Nemo-Q5 (~8.7 GB)
 
     for p in candidate_paths:
         if not p:
@@ -179,9 +264,195 @@ def get_llama_model(model_path: Optional[str] = None, temperature: float = DEFAU
         downloaded = hf_hub_download(
             repo_id=DEFAULT_REPO_ID,
             filename=DEFAULT_FILENAME,
-            local_dir=LOCAL_DIR
+            local_dir=LOCAL_DIR,
         )
         valid_target_path = os.path.abspath(downloaded)
+
+    return valid_target_path
+
+
+def _find_or_download_llama_server(server_dir: str = "/content/llama-server") -> str:
+    """Individua o scarica i binari precompilati CUDA di `llama-server` (Linux x64)."""
+    import glob
+    import json
+    import shutil
+    import tarfile
+    import urllib.request
+
+    existing = shutil.which("llama-server")
+    if existing:
+        return existing
+
+    os.makedirs(server_dir, exist_ok=True)
+    for root, _, files in os.walk(server_dir):
+        if "llama-server" in files:
+            bin_path = os.path.join(root, "llama-server")
+            os.chmod(bin_path, 0o755)
+            return bin_path
+
+    # Determina gli asset CUDA 12.8 (compatibili con driver NVIDIA >= 570, inclusi Colab L4 CUDA 13.0 e T4 CUDA 12.x)
+    fallback_tag = "b13171"
+    bin_url = f"https://github.com/ggml-org/llama.cpp/releases/download/{fallback_tag}/llama-{fallback_tag}-bin-ubuntu-cuda-12.8-x64.tar.gz"
+    cudart_url = f"https://github.com/ggml-org/llama.cpp/releases/download/{fallback_tag}/cudart-llama-{fallback_tag}-bin-ubuntu-cuda-12.8-x64.tar.gz"
+
+    try:
+        req = urllib.request.Request(
+            "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=10",
+            headers={"User-Agent": "AgenticAskMeIR/1.0"},
+        )
+        rels = json.loads(urllib.request.urlopen(req, timeout=15).read().decode("utf-8"))
+        for rel in rels:
+            if not rel.get("tag_name", "").startswith("b"):
+                continue
+            assets = {a["name"]: a["browser_download_url"] for a in rel.get("assets", [])}
+            bin_match = next((u for n, u in assets.items() if n.startswith("llama-") and "bin-ubuntu-cuda-12.8-x64.tar.gz" in n), None)
+            rt_match = next((u for n, u in assets.items() if n.startswith("cudart-llama-") and "bin-ubuntu-cuda-12.8-x64.tar.gz" in n), None)
+            if bin_match and rt_match:
+                bin_url, cudart_url = bin_match, rt_match
+                break
+    except Exception:
+        pass
+
+    for label, url in [("llama-server CUDA", bin_url), ("cudart CUDA 12.8", cudart_url)]:
+        tgz_path = os.path.join(server_dir, os.path.basename(url))
+        print(f"[LLAMA-SERVER] Download {label}: {os.path.basename(url)}...")
+        urllib.request.urlretrieve(url, tgz_path)
+        with tarfile.open(tgz_path, "r:gz") as tar:
+            tar.extractall(path=server_dir)
+        try:
+            os.remove(tgz_path)
+        except Exception:
+            pass
+
+    for root, _, files in os.walk(server_dir):
+        if "llama-server" in files:
+            bin_path = os.path.join(root, "llama-server")
+            os.chmod(bin_path, 0o755)
+            return bin_path
+
+    raise FileNotFoundError(f"Binario 'llama-server' non trovato in {server_dir} dopo l'estrazione.")
+
+
+def start_llama_server(
+    model_path: Optional[str] = None,
+    n_parallel: int = 3,
+    n_ctx_total: int = 16384,
+    port: int = 8000,
+    temperature: float = DEFAULT_TEMPERATURE,
+    server_dir: str = "/content/llama-server",
+) -> LlamaServerChatClient:
+    """
+    Avvia `llama-server` nativo in background con Continuous Batching (`-cb -np N`),
+    Flash Attention (`-fa on`) e 1 sola copia dei pesi GGUF in VRAM.
+    """
+    global _cached_llm, _llama_server_proc
+    import gc
+    import subprocess
+    import time
+
+    base_url = f"http://127.0.0.1:{port}/v1"
+    if _check_server_health(port=port):
+        os.environ["LLAMA_SERVER_URL"] = base_url
+        _cached_llm = LlamaServerChatClient(base_url=base_url, temperature=temperature)
+        print(f"[LLAMA-SERVER] Server gia' attivo su {base_url} (Continuous Batching pronto!).")
+        return _cached_llm
+
+    # Libera eventuale istanza ChatLlamaCpp precedente per non occupare VRAM doppia
+    if _cached_llm is not None:
+        _cached_llm = None
+        gc.collect()
+
+    gguf_path = ensure_model_file(model_path)
+    server_bin = _find_or_download_llama_server(server_dir=server_dir)
+
+    # Costruisci LD_LIBRARY_PATH con le librerie estratte da llama-server + driver NVIDIA
+    so_dirs = [os.path.dirname(server_bin)]
+    for root, _, files in os.walk(server_dir):
+        if any(".so" in f for f in files) and root not in so_dirs:
+            so_dirs.append(root)
+    for d in ("/usr/lib64-nvidia", "/usr/local/cuda/lib64"):
+        if os.path.isdir(d) and d not in so_dirs:
+            so_dirs.append(d)
+
+    env = os.environ.copy()
+    existing_ld = env.get("LD_LIBRARY_PATH", "")
+    env["LD_LIBRARY_PATH"] = ":".join(so_dirs) + (":" + existing_ld if existing_ld else "")
+
+    log_path = os.path.join(REPO_ROOT, "llama_server.log")
+    cmd = [
+        server_bin,
+        "-m", gguf_path,
+        "-ngl", "99",
+        "-c", str(n_ctx_total),
+        "-np", str(n_parallel),
+        "-fa", "on",
+        "-cb",
+        "--host", "127.0.0.1",
+        "--port", str(port),
+    ]
+    print(f"[LLAMA-SERVER] Avvio con Continuous Batching (-np {n_parallel}, -c {n_ctx_total}, -fa on)...")
+    log_f = open(log_path, "w", encoding="utf-8")
+    _llama_server_proc = subprocess.Popen(cmd, stdout=log_f, stderr=subprocess.STDOUT, env=env)
+
+    # Attesa caricamento modello in VRAM (fino a 120s)
+    t0 = time.time()
+    while time.time() - t0 < 120:
+        if _check_server_health(port=port):
+            os.environ["LLAMA_SERVER_URL"] = base_url
+            _cached_llm = LlamaServerChatClient(base_url=base_url, temperature=temperature)
+            print(f"[LLAMA-SERVER] Pronto in {time.time() - t0:.1f}s su {base_url} (slot paralleli: {n_parallel})!")
+            return _cached_llm
+        if _llama_server_proc.poll() is not None:
+            log_f.close()
+            tail = ""
+            try:
+                with open(log_path, encoding="utf-8", errors="replace") as rf:
+                    tail = "".join(rf.readlines()[-30:])
+            except Exception:
+                pass
+            raise RuntimeError(f"llama-server terminato prematuramente (exit={_llama_server_proc.returncode}):\n{tail}")
+        time.sleep(1.5)
+
+    raise TimeoutError(f"Timeout avvio llama-server (vedi {log_path}).")
+
+
+def stop_llama_server() -> None:
+    """Termina il processo `llama-server` eventualmente avviato in background."""
+    global _llama_server_proc, _cached_llm
+    if _llama_server_proc is not None:
+        try:
+            _llama_server_proc.terminate()
+            _llama_server_proc.wait(timeout=5)
+        except Exception:
+            try:
+                _llama_server_proc.kill()
+            except Exception:
+                pass
+        _llama_server_proc = None
+    os.environ.pop("LLAMA_SERVER_URL", None)
+    _cached_llm = None
+
+
+def get_llama_model(model_path: Optional[str] = None, temperature: float = DEFAULT_TEMPERATURE):
+    """
+    Inizializza e restituisce un'istanza singleton del modello LLM:
+    - Se `llama-server` (Continuous Batching) è attivo (`LLAMA_SERVER_URL` o porta 8000),
+      restituisce il client HTTP thread-safe `LlamaServerChatClient`.
+    - Altrimenti carica `ChatLlamaCpp` in-process (fallback trasparente).
+    """
+    global _cached_llm
+    if _cached_llm is not None:
+        return _cached_llm
+
+    server_url = os.getenv("LLAMA_SERVER_URL")
+    if server_url or _check_server_health(port=8000):
+        base_url = server_url or "http://127.0.0.1:8000/v1"
+        _cached_llm = LlamaServerChatClient(base_url=base_url, temperature=temperature)
+        print(f"[INIT] Connesso a llama-server Continuous Batching su {base_url} (temperature={temperature})!")
+        return _cached_llm
+
+    _preload_cuda_libraries()
+    valid_target_path = ensure_model_file(model_path)
 
     print(f"[INIT] Caricamento del modello GGUF in memoria da {valid_target_path} (temperature={temperature})...")
     try:

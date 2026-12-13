@@ -5,9 +5,11 @@ import re
 import string
 import collections
 import datetime
+import threading
 from typing import List, Dict, Optional, Tuple, Any
 
 DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "agentic_history.db")
+_DB_LOCK = threading.Lock()
 
 
 def normalize_qa_text(s: str) -> str:
@@ -223,7 +225,10 @@ def evaluate_with_llm_judge(
         f"Issue your JudgeVerdict JSON."
     )
 
-    prev_temp = getattr(llm, "temperature", None)
+    # Passa temperature=0.0 per-call (thread-safe con llama-server in continuous batching);
+    # muta l'attributo llm.temperature solo per client locali non-HTTP (ChatLlamaCpp / mock).
+    is_http_client = bool(getattr(llm, "is_thread_safe_http", False))
+    prev_temp = getattr(llm, "temperature", None) if not is_http_client else None
     try:
         if prev_temp is not None:
             try:
@@ -234,6 +239,7 @@ def evaluate_with_llm_judge(
             llm,
             JudgeVerdict,
             [SystemMessage(content=judge_system), HumanMessage(content=judge_user)],
+            temperature=0.0,
         )
         if verdict is not None:
             return bool(verdict.is_equivalent), (verdict.reasoning or "").strip()
@@ -428,28 +434,29 @@ def log_query_run(
     mode_clean = "baseline" if str(system_mode).lower() in ("baseline", "local", "local_only", "kb_only") else "full"
     bench_clean = str(benchmark_name or "HOTPOTQA").strip().upper()
 
-    conn = sqlite3.connect(db_path)
-    cursor = conn.cursor()
-    cursor.execute("""
-        INSERT INTO query_runs (
-            timestamp, system_mode, benchmark_name, query, gold_answer, final_answer, is_correct,
-            accuracy, f1_score, precision, recall, exact_match, rouge_l, hit,
-            lexical_accuracy, judge_reasoning,
-            num_refinement, num_planning, refiner_tools, steps_trace, reasoning,
-            retrieved_context, feedback_history, execution_time_sec
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    """, (
-        ts, mode_clean, bench_clean, query, gold_answer, final_answer,
-        1 if is_correct else 0 if is_correct is not None else None,
-        accuracy if accuracy is not None else (1.0 if is_correct else 0.0 if is_correct is not None else None),
-        f1, precision, recall, em, rouge_l, hit,
-        lexical_accuracy, str(judge_reasoning or ""),
-        num_refinement, num_planning, tools_str, steps_str, reasoning,
-        retrieved_context, fb_str, execution_time_sec
-    ))
-    conn.commit()
-    inserted_id = cursor.lastrowid
-    conn.close()
+    with _DB_LOCK:
+        conn = sqlite3.connect(db_path, timeout=30.0)
+        cursor = conn.cursor()
+        cursor.execute("""
+            INSERT INTO query_runs (
+                timestamp, system_mode, benchmark_name, query, gold_answer, final_answer, is_correct,
+                accuracy, f1_score, precision, recall, exact_match, rouge_l, hit,
+                lexical_accuracy, judge_reasoning,
+                num_refinement, num_planning, refiner_tools, steps_trace, reasoning,
+                retrieved_context, feedback_history, execution_time_sec
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (
+            ts, mode_clean, bench_clean, query, gold_answer, final_answer,
+            1 if is_correct else 0 if is_correct is not None else None,
+            accuracy if accuracy is not None else (1.0 if is_correct else 0.0 if is_correct is not None else None),
+            f1, precision, recall, em, rouge_l, hit,
+            lexical_accuracy, str(judge_reasoning or ""),
+            num_refinement, num_planning, tools_str, steps_str, reasoning,
+            retrieved_context, fb_str, execution_time_sec
+        ))
+        conn.commit()
+        inserted_id = cursor.lastrowid
+        conn.close()
     return inserted_id
 
 

@@ -3,6 +3,7 @@ import sqlite3
 import pickle
 import re
 import collections
+import threading
 from typing import List, Dict, Optional
 from rank_bm25 import BM25Okapi
 
@@ -10,9 +11,10 @@ DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "wikipedia_lo
 INDEX_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bm25_index.pkl")
 CORPUS_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "corpus.pkl")
 
-# In-memory cache to prevent disk I/O bottlenecks during multi-step reasoning
+# In-memory cache to prevent disk I/O bottlenecks during multi-step reasoning (thread-safe)
 _CACHED_BM25: Optional[BM25Okapi] = None
 _CACHED_CORPUS: Optional[List[Dict[str, str]]] = None
+_BM25_LOCK = threading.Lock()
 
 # --- DEFAULT CURATED WIKIPEDIA SEED ARTICLES ---
 SEED_WIKIPEDIA_ARTICLES = [
@@ -439,18 +441,19 @@ def _build_bm25_from_sqlite():
 
 def _get_bm25():
     """
-    Returns the cached BM25 instance or loads it.
+    Returns the cached BM25 instance or loads it (thread-safe).
     """
     global _CACHED_BM25, _CACHED_CORPUS
     if _CACHED_BM25 is not None and _CACHED_CORPUS is not None:
         return _CACHED_BM25, _CACHED_CORPUS
-        
-    if not os.path.exists(DB_PATH):
-        init_db()
-    else:
-        _build_bm25_from_sqlite()
-        
-    return _CACHED_BM25, _CACHED_CORPUS
+    with _BM25_LOCK:
+        if _CACHED_BM25 is not None and _CACHED_CORPUS is not None:
+            return _CACHED_BM25, _CACHED_CORPUS
+        if not os.path.exists(DB_PATH):
+            init_db()
+        else:
+            _build_bm25_from_sqlite()
+        return _CACHED_BM25, _CACHED_CORPUS
 
 def search_index(query: str, top_k: int = 3) -> str:
     """

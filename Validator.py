@@ -190,26 +190,25 @@ EVALUATION RULES:
 Return a single JSON object conforming strictly to the ValidatorDecision schema."""
     else:
         system_prompt = """You are the Semantic Routing Validator for an Agentic Information Retrieval system implementing Adaptive-RAG (Jeong et al., 2024), Self-RAG (Asai et al., 2023), and Reflexion (Shinn et al., 2023).
-Classify the query into one of the 5 `query_complexity` categories and choose `next_action`.
+Classify the query into `query_complexity` and choose `next_action`.
 
-CATEGORY DEFINITIONS AND ROUTING:
-1. 'comparative_two_entities' -> 'route_to_refinement' (Turn 0 only):
-   The question explicitly names TWO distinct entities and compares them or asks if they share a property:
+DECISION ORDER AT TURN 0 (when Refinement Count = 0):
+Check rules 1, 2, 3 FIRST before rule 4!
+1. 'comparative_two_entities' -> 'route_to_refinement':
+   If the question names TWO distinct entities and compares them or checks if they share a property:
    - "Were [Entity A] and [Entity B] of the same [property]?"
    - "Are [Entity A] and [Entity B] located in the same [place]?"
    - "Are [Entity A] and [Entity B] both [property]?"
-   - "Who is older / taller / larger, [Entity A] or [Entity B]?"
-2. 'telegraphic_keywords' -> 'route_to_refinement' (Turn 0 only):
-   A short keyword-style search phrase (2-6 words) with NO question grammar (e.g. "[topic] [attribute] average", "symptoms [condition]").
-3. 'noisy_or_ambiguous' -> 'route_to_refinement' (Turn 0 only):
+   - "Who is older / younger / taller / larger, [Entity A] or [Entity B]?"
+   CRITICAL: A comparison of two named entities is ALWAYS 'comparative_two_entities', NEVER 'bridge_or_factual'!
+2. 'telegraphic_keywords' -> 'route_to_refinement':
+   A short keyword-only search string (2-6 words) with NO full question grammar (e.g. "[topic] [attribute] average").
+3. 'noisy_or_ambiguous' -> 'route_to_refinement':
    Contains conversational filler/chit-chat OR is under-specified/ambiguous because key context (year, season, edition, sport, version) is missing.
 4. 'bridge_or_factual' -> 'route_to_planning':
-   ANY well-formed question about a single target, including:
-   - Sequential multi-hop BRIDGE questions (e.g. "What [position] was held by the [person] who [acted] in [Work]?", "The director of [Film] is based in what city?"). Even though a bridge question is multi-hop, it is NOT a parallel comparison of two named entities -> ALWAYS classify as 'bridge_or_factual' and route to 'route_to_planning'!
-   - Descriptive identification questions (e.g. "What [genre] series, described as [clues], has [feature]?").
-   - Direct factual questions.
+   ONLY when rules 1, 2, 3 do NOT apply: a well-formed single-target factual question, descriptive identification question, or sequential multi-hop bridge question (e.g. "What [position] was held by the [person] who [acted] in [Work]?").
 5. 'already_refined' -> 'route_to_planning':
-   Sub-queries that were already refined (Refinement Count > 0).
+   USE THIS ONLY WHEN Refinement Count > 0 (NEVER when Refinement Count = 0!).
 
 CRITICAL: NEVER choose 'finish' before retrieval (Planning Count = 0).
 Return a single JSON object conforming strictly to the ValidatorDecision schema."""
@@ -382,9 +381,8 @@ Verify strict factual support and issue your ValidatorDecision JSON."""
                 print(f"      [SELF-RAG GROUNDING CHECK] Risposta verificata e supportata dal contesto (grounding ratio: {grounding_ratio:.2f}).")
                 decision_obj.is_context_relevant = True
                 act = "finish"
-            elif not is_polar_ans and novel_ans_tokens and all(w in ctx_digits_norm for w in novel_ans_tokens) and decision_obj.is_context_relevant and decision_obj.next_action == "finish":
+            elif not is_polar_ans and novel_ans_tokens and all(w in ctx_digits_norm for w in novel_ans_tokens) and decision_obj.is_context_relevant and decision_obj.is_query_answered and decision_obj.next_action == "finish":
                 print(f"      [SELF-RAG GROUNDING CHECK] Risposta canonica verificata nel contesto (grounding ratio: {grounding_ratio:.2f}).")
-                decision_obj.is_query_answered = True
                 act = "finish"
 
         # --- ROUTING ADAPTIVE-RAG BASATO SULLA CATEGORIA PREDETTA DALL'LLM ---

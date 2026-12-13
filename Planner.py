@@ -2,6 +2,7 @@ import json
 import logging
 import re
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -48,9 +49,10 @@ if hasattr(sys.stdout, "reconfigure"):
     except Exception:
         pass
 
-# In-memory HTTP response cache and polite rate-limiter for MediaWiki API
+# In-memory HTTP response cache and polite rate-limiter for MediaWiki API (thread-safe for continuous batching)
 _WIKI_CACHE: Dict[str, dict] = {}
 _LAST_WIKI_TS: float = 0.0
+_WIKI_LOCK = threading.Lock()
 MIN_WIKI_INTERVAL: float = 0.55
 
 WIKI_HEADERS = {
@@ -82,24 +84,27 @@ def sanitize_preserving_quotes(q: str) -> str:
 
 
 def _wiki_fetch_json(url: str, timeout: int = 8) -> dict:
-    """Fetches JSON from MediaWiki API with caching, polite pacing, gzip support, and HTTP 429 retry."""
+    """Fetches JSON from MediaWiki API with caching, thread-safe polite pacing, gzip support, and HTTP 429 retry."""
     global _LAST_WIKI_TS
-    if url in _WIKI_CACHE:
-        return _WIKI_CACHE[url]
+    with _WIKI_LOCK:
+        if url in _WIKI_CACHE:
+            return _WIKI_CACHE[url]
     import gzip
     for attempt in range(3):
-        elapsed = time.time() - _LAST_WIKI_TS
-        if elapsed < MIN_WIKI_INTERVAL:
-            time.sleep(MIN_WIKI_INTERVAL - elapsed)
-        try:
+        with _WIKI_LOCK:
+            elapsed = time.time() - _LAST_WIKI_TS
+            if elapsed < MIN_WIKI_INTERVAL:
+                time.sleep(MIN_WIKI_INTERVAL - elapsed)
             _LAST_WIKI_TS = time.time()
+        try:
             req = urllib.request.Request(url, headers=WIKI_HEADERS)
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 raw_bytes = resp.read()
                 if resp.info().get("Content-Encoding") == "gzip":
                     raw_bytes = gzip.decompress(raw_bytes)
                 data = json.loads(raw_bytes.decode("utf-8"))
-                _WIKI_CACHE[url] = data
+                with _WIKI_LOCK:
+                    _WIKI_CACHE[url] = data
                 return data
         except urllib.error.HTTPError as he:
             if he.code == 429 and attempt < 2:
@@ -755,7 +760,10 @@ def planner_node(state: GraphState, llm) -> dict:
 
     feedback_history = state.get("feedback_history", [])
     feedback_context = ""
-    if feedback_history:
+    # Inietta il Reflexion Memory Buffer SOLO dal Ciclo 2 in poi (num_plan > 0):
+    # al Ciclo 1 `feedback_history` contiene solo note di routing del Validator (Turno 0),
+    # che non sono critiche di tentativi falliti e contaminerebbero il reasoning ReAct.
+    if num_plan > 0 and feedback_history:
         feedback_context = (
             "\n\n[REFLEXION MEMORY BUFFER - CRITIQUE FROM PREVIOUS ATTEMPTS]\n"
             + "\n".join(f"- {f}" for f in feedback_history[-4:])
@@ -1037,9 +1045,9 @@ Return a single JSON object conforming strictly to the ReActStep schema."""
             "This is a SPECIFIC ENTITY / ROLE / NUMBER / CHOICE question (NOT a yes/no question!). "
             "NEVER start `final_answer` with 'yes' or 'no'! "
             "In `reasoning`, verify the exact entity, title, role, location, company, or number from the evidence:\n"
-            "- TARGET ROLE/POSITION: If the question asks for a position, office, or role ('What position was held by...'), output ONLY the official title or position (e.g. 'Minister of Foreign Affairs', 'Ambassador', 'Director'), NEVER the person's name.\n"
-            "- AGE COMPARISON: For 'Who is older, X or Y?', compare exact birth years. The person born in the EARLIER year (smaller number, e.g. 1945 < 1958) was born first and is OLDER. In `final_answer`, output ONLY the older person's name.\n"
-            "- SEATED CAPACITY: For venue seating questions, copy the exact seated capacity span from the evidence (e.g. '15,000 seated' or '12,500 seats'), NOT total standing or festival capacity.\n"
+            "- TARGET ROLE/POSITION: If the question asks for a position, office, or role ('What position was held by...'), output ONLY the official title or position, NEVER the person's name.\n"
+            "- AGE COMPARISON: For 'Who is older, [Entity A] or [Entity B]?', compare exact birth years from the evidence. The person born in the EARLIER year (smaller number) was born first and is OLDER. In `final_answer`, output ONLY the older person's name.\n"
+            "- SEATED CAPACITY: For venue seating questions, copy ONLY the exact seated capacity span found verbatim in the evidence (e.g. '<N> seated'), NEVER invent a number and do NOT use standing/festival capacity.\n"
             "- LOCATION / RESIDENCE: Output the specific neighborhood/city span stated in the person's biography.\n"
             "- ORGANIZATION / COMPANY: Output the exact organization, record label, or parent company identified in the evidence.\n"
             "In `final_answer`, output ONLY the concise canonical answer span. Do NOT write a full comparative sentence!"
