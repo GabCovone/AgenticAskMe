@@ -7,7 +7,7 @@ import warnings
 from typing import Any, Dict, List, Literal, Optional, Set
 from pydantic import BaseModel, Field
 from langchain_core.tools import tool
-from langchain_core.messages import SystemMessage, HumanMessage
+from langchain_core.messages import SystemMessage, HumanMessage, AIMessage
 from state import GraphState, invoke_structured_json
 
 warnings.filterwarnings("ignore")
@@ -190,13 +190,22 @@ Issue your RefinerDecision JSON."""
         decision: Optional[RefinerDecision] = None
         content_resp = ""
         try:
+            refiner_msgs = [
+                SystemMessage(content=system_prompt),
+                HumanMessage(content="Global Original Query: 'Were Pablo Picasso and Henri Matisse of the same nationality?'\nCurrent Sub-Query to refine: 'Were Pablo Picasso and Henri Matisse of the same nationality?'\n\nIssue your RefinerDecision JSON."),
+                AIMessage(content='{"reflection": "Comparative query checking a shared attribute of two independent people.", "reasoning": "Apply Least-to-Most decomposition into two atomic sub-queries preserving exact names.", "tool_name": "decompose_query", "sub_queries": ["What is the nationality of Pablo Picasso?", "What is the nationality of Henri Matisse?"], "rewritten_text": ""}'),
+                HumanMessage(content="Global Original Query: 'symptoms low blood sugar'\nCurrent Sub-Query to refine: 'symptoms low blood sugar'\n\nIssue your RefinerDecision JSON."),
+                AIMessage(content='{"reflection": "Very short telegraphic keyword query.", "reasoning": "Apply Query2doc to generate a short factual pseudo-passage adding relevant retrieval terms.", "tool_name": "expand_query", "sub_queries": [], "rewritten_text": "Low blood sugar (hypoglycemia) happens when blood glucose falls below normal levels. Common symptoms include shakiness, sweating, dizziness, hunger, irritability and confusion."}'),
+                HumanMessage(content="Global Original Query: 'who won the world cup'\nCurrent Sub-Query to refine: 'who won the world cup'\n\nIssue your RefinerDecision JSON."),
+                AIMessage(content='{"reflection": "Ambiguous query missing sport and edition.", "reasoning": "Apply Rewrite-Retrieve-Read to turn it into an explicit search-engine query.", "tool_name": "rewrite_query", "sub_queries": [], "rewritten_text": "winner of the most recent FIFA World Cup"}'),
+                HumanMessage(content="Global Original Query: 'In which city was the author of the novel The Name of the Rose born?'\nCurrent Sub-Query to refine: 'In which city was the author of the novel The Name of the Rose born?'\n\nIssue your RefinerDecision JSON."),
+                AIMessage(content='{"reflection": "Well-formed sequential bridge question.", "reasoning": "Keep unchanged so the ReAct Planner can resolve the hops sequentially.", "tool_name": "keep_query_unchanged", "sub_queries": [], "rewritten_text": ""}'),
+                HumanMessage(content=user_prompt),
+            ]
             decision, content_resp = invoke_structured_json(
                 llm,
                 RefinerDecision,
-                [
-                    SystemMessage(content=system_prompt),
-                    HumanMessage(content=user_prompt),
-                ],
+                refiner_msgs,
             )
         except Exception as e:
             print(f"[REFINER ERROR] Errore inferenza per la sub-query: {e}")

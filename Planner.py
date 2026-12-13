@@ -1023,10 +1023,13 @@ Return a single JSON object conforming strictly to the ReActStep schema."""
 
     if polar:
         answer_format_rule = (
-            "This is a YES/NO comparative question. In `reasoning`, explicitly state the exact requested attribute found for Entity 1 "
-            "and the exact requested attribute found for Entity 2 separately. "
-            "Pay strict attention to spatial/categorical granularity: if the question asks about 'same neighborhood' or 'same province', sharing the same broad region or metropolitan city "
-            "does NOT mean same neighborhood (e.g. District Alpha vs District Beta in City Gamma -> answer 'no')! "
+            "This is a YES/NO comparative question. In `reasoning`, first identify the EXACT property asked by the question "
+            "(e.g. nationality, country, city, neighborhood, genre, occupation), then state that exact property found for Entity 1 "
+            "and for Entity 2 separately, and compare them strictly at the requested level:\n"
+            "- If BOTH entities share the exact requested property (e.g. both are American / from the United States when asked about 'same nationality', "
+            "even if born in different US cities or states), you MUST answer 'yes'.\n"
+            "- If they DIFFER on the exact granularity requested (e.g. different neighborhoods when asked about 'same neighborhood', "
+            "even if in the same city), you MUST answer 'no'.\n"
             "Then in `final_answer`, start with 'yes,' or 'no,' (lowercase) followed by a concise 1-sentence factual justification."
         )
     else:

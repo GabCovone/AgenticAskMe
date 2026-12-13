@@ -2,7 +2,7 @@ import re
 import sys
 from typing import Literal, Optional
 from pydantic import BaseModel, Field
-from langchain_core.messages import SystemMessage, HumanMessage
+from langchain_core.messages import SystemMessage, HumanMessage, AIMessage
 from state import GraphState, invoke_structured_json
 
 if hasattr(sys.stdout, "reconfigure"):
@@ -146,7 +146,7 @@ EVALUATION RULES:
 1. is_context_relevant (IsRel): True if the retrieved evidence contains factual information about the entities in the question.
 2. is_query_answered (IsSup):
    - True if the Proposed Final Answer directly answers the question AND every factual claim in it is supported by the Retrieved Evidence.
-   - For polar questions (Yes/No): A negative answer starting with 'no' IS FULLY VALID and SUPPORTED (is_query_answered = True) when the evidence shows the two entities differ in the requested property (e.g. different neighborhoods: District Alpha vs District Beta).
+   - For polar questions (Yes/No): Verify that the yes/no verdict matches the EXACT property requested by the question. If the evidence confirms both entities share the requested property (e.g. both are American / from the United States when asked about 'same nationality', even if born in different cities/states), then 'yes' is True and 'no' is FALSE (contradicted). Conversely, if the evidence shows they differ on the exact requested property (e.g. different neighborhoods when asked about 'same neighborhood'), then 'no' is True.
    - For comparative questions involving two entities, BOTH entities must have supporting facts in the Retrieved Evidence.
    - False if the answer answers with the wrong type of entity (e.g. returns a person's name when asked for a government position or title), repeats the question circularly, or hallucinates facts not in the evidence.
 3. next_action:
@@ -208,13 +208,61 @@ Verify strict factual support and issue your ValidatorDecision JSON."""
         decision_obj = None
         content_resp = ""
         try:
+            msgs = [SystemMessage(content=system_prompt)]
+            # Few-shot JSON multi-turn al Turno 0 (100% agentico, zero override deterministici):
+            # guida il ragionamento del modello 12B nel distinguere comparative/telegrafiche/ambigue vs bridge.
+            if not evaluating_final_synthesis and num_ref == 0 and num_plan == 0:
+                few_shot_pairs = [
+                    (
+                        "Original User Request: 'Were Pablo Picasso and Henri Matisse of the same nationality?'\n"
+                        "Sub-Query under evaluation: 'Were Pablo Picasso and Henri Matisse of the same nationality?'\n"
+                        "Current Retrieved Context:\nNo context retrieved yet.\n\n"
+                        "Metrics: Refinement Count=0/4, Planning Count=0/4\n\nIssue your ValidatorDecision JSON.",
+                        '{"reflection": "Comparative question asking whether two separate people share a trait.", '
+                        '"reasoning": "This query compares two independent entities (Pablo Picasso and Henri Matisse) on nationality. Finding each person\'s nationality separately requires Least-to-Most decomposition in the Refiner.", '
+                        '"query_complexity": "complex", "is_context_relevant": false, "is_query_answered": false, '
+                        '"feedback": "Decompose into two atomic sub-queries, one for each entity.", "next_action": "route_to_refinement"}',
+                    ),
+                    (
+                        "Original User Request: 'In which city was the author of the novel The Name of the Rose born?'\n"
+                        "Sub-Query under evaluation: 'In which city was the author of the novel The Name of the Rose born?'\n"
+                        "Current Retrieved Context:\nNo context retrieved yet.\n\n"
+                        "Metrics: Refinement Count=0/4, Planning Count=0/4\n\nIssue your ValidatorDecision JSON.",
+                        '{"reflection": "Well-formed sequential multi-hop bridge question.", '
+                        '"reasoning": "This is a single sequential bridge question (find author -> find birth city), not a parallel comparison. The ReAct Planner should solve it step by step directly.", '
+                        '"query_complexity": "simple", "is_context_relevant": false, "is_query_answered": false, '
+                        '"feedback": "Execute sequential ReAct multi-hop retrieval.", "next_action": "route_to_planning"}',
+                    ),
+                    (
+                        "Original User Request: 'symptoms low blood sugar'\n"
+                        "Sub-Query under evaluation: 'symptoms low blood sugar'\n"
+                        "Current Retrieved Context:\nNo context retrieved yet.\n\n"
+                        "Metrics: Refinement Count=0/4, Planning Count=0/4\n\nIssue your ValidatorDecision JSON.",
+                        '{"reflection": "Short telegraphic keyword query without full question structure.", '
+                        '"reasoning": "Telegraphic keyword queries benefit from Query2doc semantic expansion in the Refiner before retrieval.", '
+                        '"query_complexity": "complex", "is_context_relevant": false, "is_query_answered": false, '
+                        '"feedback": "Expand telegraphic query with Query2doc.", "next_action": "route_to_refinement"}',
+                    ),
+                    (
+                        "Original User Request: 'who won the world cup'\n"
+                        "Sub-Query under evaluation: 'who won the world cup'\n"
+                        "Current Retrieved Context:\nNo context retrieved yet.\n\n"
+                        "Metrics: Refinement Count=0/4, Planning Count=0/4\n\nIssue your ValidatorDecision JSON.",
+                        '{"reflection": "Under-specified and ambiguous query missing year and sport.", '
+                        '"reasoning": "This query is ambiguous and needs Rewrite-Retrieve-Read reformulation in the Refiner to become an explicit search query.", '
+                        '"query_complexity": "complex", "is_context_relevant": false, "is_query_answered": false, '
+                        '"feedback": "Rewrite ambiguous query into an explicit search query.", "next_action": "route_to_refinement"}',
+                    ),
+                ]
+                for fs_u, fs_a in few_shot_pairs:
+                    msgs.append(HumanMessage(content=fs_u))
+                    msgs.append(AIMessage(content=fs_a))
+            msgs.append(HumanMessage(content=user_prompt))
+
             decision_obj, content_resp = invoke_structured_json(
                 llm,
                 ValidatorDecision,
-                [
-                    SystemMessage(content=system_prompt),
-                    HumanMessage(content=user_prompt),
-                ],
+                msgs,
             )
             if decision_obj is None and content_resp:
                 decision_obj = _text_fallback_decision(content_resp, evaluating_final_synthesis)
