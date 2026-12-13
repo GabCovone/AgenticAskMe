@@ -17,6 +17,7 @@ class GraphState(TypedDict, total=False):
     feedback_history: List[str]
     final_answer: str
     retrieval_mode: Optional[str]
+    refiner_tools: List[str]
 
 
 def _clean_json_candidate(raw: str) -> str:

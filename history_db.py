@@ -103,8 +103,9 @@ def compute_qa_metrics(prediction: str, ground_truth: str, question: str = "") -
     }
 
 
-def init_history_db(db_path: str = DB_PATH) -> None:
+def init_history_db(db_path: Optional[str] = None) -> None:
     """Inizializza la tabella SQLite per la persistenza delle esecuzioni multi-agente."""
+    db_path = db_path or DB_PATH
     conn = sqlite3.connect(db_path)
     cursor = conn.cursor()
     cursor.execute("""
@@ -112,6 +113,7 @@ def init_history_db(db_path: str = DB_PATH) -> None:
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             timestamp TEXT NOT NULL,
             system_mode TEXT DEFAULT 'full',
+            benchmark_name TEXT DEFAULT 'HOTPOTQA',
             query TEXT NOT NULL,
             gold_answer TEXT,
             final_answer TEXT NOT NULL,
@@ -121,8 +123,11 @@ def init_history_db(db_path: str = DB_PATH) -> None:
             precision REAL,
             recall REAL,
             exact_match REAL,
+            rouge_l REAL,
+            hit REAL,
             num_refinement INTEGER DEFAULT 0,
             num_planning INTEGER DEFAULT 0,
+            refiner_tools TEXT,
             steps_trace TEXT,
             reasoning TEXT,
             retrieved_context TEXT,
@@ -130,11 +135,19 @@ def init_history_db(db_path: str = DB_PATH) -> None:
             execution_time_sec REAL DEFAULT 0.0
         )
     """)
-    # Migrazione dinamica se la colonna system_mode non esiste
+    # Migrazione dinamica per database esistenti (retrocompatibilita' con agentic_history.db)
     cursor.execute("PRAGMA table_info(query_runs)")
     existing_cols = [row[1] for row in cursor.fetchall()]
-    if "system_mode" not in existing_cols:
-        cursor.execute("ALTER TABLE query_runs ADD COLUMN system_mode TEXT DEFAULT 'full'")
+    migrations = [
+        ("system_mode", "TEXT DEFAULT 'full'"),
+        ("benchmark_name", "TEXT DEFAULT 'HOTPOTQA'"),
+        ("rouge_l", "REAL"),
+        ("hit", "REAL"),
+        ("refiner_tools", "TEXT"),
+    ]
+    for col_name, col_def in migrations:
+        if col_name not in existing_cols:
+            cursor.execute(f"ALTER TABLE query_runs ADD COLUMN {col_name} {col_def}")
     conn.commit()
     conn.close()
 
@@ -157,9 +170,14 @@ def log_query_run(
     feedback_history: Any = "",
     execution_time_sec: float = 0.0,
     system_mode: str = "full",
-    db_path: str = DB_PATH,
+    benchmark_name: str = "HOTPOTQA",
+    rouge_l: Optional[float] = None,
+    hit: Optional[float] = None,
+    refiner_tools: Any = "",
+    db_path: Optional[str] = None,
 ) -> int:
     """Salva una singola esecuzione nel database con metriche, passaggi e ragionamento completo."""
+    db_path = db_path or DB_PATH
     init_history_db(db_path)
 
     # Se non sono fornite esternamente, calcola automaticamente le metriche standard
@@ -183,24 +201,30 @@ def log_query_run(
     else:
         fb_str = str(feedback_history or "")
 
+    if isinstance(refiner_tools, (list, dict)):
+        tools_str = json.dumps(refiner_tools, ensure_ascii=False)
+    else:
+        tools_str = str(refiner_tools or "")
+
     ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     mode_clean = "baseline" if str(system_mode).lower() in ("baseline", "local", "local_only", "kb_only") else "full"
+    bench_clean = str(benchmark_name or "HOTPOTQA").strip().upper()
 
     conn = sqlite3.connect(db_path)
     cursor = conn.cursor()
     cursor.execute("""
         INSERT INTO query_runs (
-            timestamp, system_mode, query, gold_answer, final_answer, is_correct,
-            accuracy, f1_score, precision, recall, exact_match,
-            num_refinement, num_planning, steps_trace, reasoning,
+            timestamp, system_mode, benchmark_name, query, gold_answer, final_answer, is_correct,
+            accuracy, f1_score, precision, recall, exact_match, rouge_l, hit,
+            num_refinement, num_planning, refiner_tools, steps_trace, reasoning,
             retrieved_context, feedback_history, execution_time_sec
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     """, (
-        ts, mode_clean, query, gold_answer, final_answer,
+        ts, mode_clean, bench_clean, query, gold_answer, final_answer,
         1 if is_correct else 0 if is_correct is not None else None,
         accuracy if accuracy is not None else (1.0 if is_correct else 0.0 if is_correct is not None else None),
-        f1, precision, recall, em,
-        num_refinement, num_planning, steps_str, reasoning,
+        f1, precision, recall, em, rouge_l, hit,
+        num_refinement, num_planning, tools_str, steps_str, reasoning,
         retrieved_context, fb_str, execution_time_sec
     ))
     conn.commit()
@@ -209,36 +233,38 @@ def log_query_run(
     return inserted_id
 
 
-def get_all_runs(mode: Optional[str] = None, db_path: str = DB_PATH) -> List[Dict[str, Any]]:
-    """Restituisce la lista di tutte le esecuzioni registrate, con filtro opzionale per system_mode ('full' o 'baseline')."""
+def get_all_runs(mode: Optional[str] = None, benchmark: Optional[str] = None, db_path: Optional[str] = None) -> List[Dict[str, Any]]:
+    """Restituisce la lista di tutte le esecuzioni registrate, con filtri opzionali per system_mode e benchmark_name."""
+    db_path = db_path or DB_PATH
     init_history_db(db_path)
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
     cursor = conn.cursor()
+    clauses, params = [], []
     if mode and mode.lower() in ("full", "baseline"):
-        cursor.execute("""
-            SELECT id, timestamp, system_mode, query, gold_answer, final_answer,
-                   is_correct, accuracy, f1_score, precision, recall, exact_match,
-                   num_refinement, num_planning, execution_time_sec
-            FROM query_runs
-            WHERE LOWER(system_mode) = ?
-            ORDER BY id DESC
-        """, (mode.lower(),))
-    else:
-        cursor.execute("""
-            SELECT id, timestamp, system_mode, query, gold_answer, final_answer,
-                   is_correct, accuracy, f1_score, precision, recall, exact_match,
-                   num_refinement, num_planning, execution_time_sec
-            FROM query_runs
-            ORDER BY id DESC
-        """)
+        clauses.append("LOWER(system_mode) = ?")
+        params.append(mode.lower())
+    if benchmark:
+        clauses.append("UPPER(COALESCE(benchmark_name, 'HOTPOTQA')) = ?")
+        params.append(str(benchmark).strip().upper())
+    where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+    cursor.execute(f"""
+        SELECT id, timestamp, system_mode, COALESCE(benchmark_name, 'HOTPOTQA') AS benchmark_name,
+               query, gold_answer, final_answer,
+               is_correct, accuracy, f1_score, precision, recall, exact_match, rouge_l, hit,
+               num_refinement, num_planning, refiner_tools, execution_time_sec
+        FROM query_runs
+        {where_sql}
+        ORDER BY id DESC
+    """, tuple(params))
     rows = [dict(row) for row in cursor.fetchall()]
     conn.close()
     return rows
 
 
-def get_run_details(run_id: int, db_path: str = DB_PATH) -> Optional[Dict[str, Any]]:
+def get_run_details(run_id: int, db_path: Optional[str] = None) -> Optional[Dict[str, Any]]:
     """Restituisce il dettaglio completo di una singola esecuzione (inclusi ragionamenti e contesti)."""
+    db_path = db_path or DB_PATH
     init_history_db(db_path)
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
@@ -249,16 +275,20 @@ def get_run_details(run_id: int, db_path: str = DB_PATH) -> Optional[Dict[str, A
     return dict(row) if row else None
 
 
-def get_history_stats(mode: Optional[str] = None, db_path: str = DB_PATH) -> Dict[str, Any]:
-    """Calcola le statistiche aggregate delle esecuzioni storiche, con filtro opzionale per system_mode ('full' o 'baseline')."""
+def get_history_stats(mode: Optional[str] = None, benchmark: Optional[str] = None, db_path: Optional[str] = None) -> Dict[str, Any]:
+    """Calcola le statistiche aggregate delle esecuzioni storiche, con filtri opzionali per system_mode e benchmark_name."""
+    db_path = db_path or DB_PATH
     init_history_db(db_path)
     conn = sqlite3.connect(db_path)
     cursor = conn.cursor()
-    where_clause = ""
-    params: tuple = ()
+    clauses, params = [], []
     if mode and mode.lower() in ("full", "baseline"):
-        where_clause = "WHERE LOWER(system_mode) = ?"
-        params = (mode.lower(),)
+        clauses.append("LOWER(system_mode) = ?")
+        params.append(mode.lower())
+    if benchmark:
+        clauses.append("UPPER(COALESCE(benchmark_name, 'HOTPOTQA')) = ?")
+        params.append(str(benchmark).strip().upper())
+    where_clause = ("WHERE " + " AND ".join(clauses)) if clauses else ""
 
     cursor.execute(f"""
         SELECT 
@@ -269,10 +299,12 @@ def get_history_stats(mode: Optional[str] = None, db_path: str = DB_PATH) -> Dic
             AVG(precision) as mean_precision,
             AVG(recall) as mean_recall,
             AVG(num_refinement) as avg_refinement,
-            AVG(num_planning) as avg_planning
+            AVG(num_planning) as avg_planning,
+            AVG(rouge_l) as mean_rouge_l,
+            AVG(hit) as mean_hit
         FROM query_runs
         {where_clause}
-    """, params)
+    """, tuple(params))
     row = cursor.fetchone()
     conn.close()
     if not row or row[0] == 0:
@@ -283,6 +315,8 @@ def get_history_stats(mode: Optional[str] = None, db_path: str = DB_PATH) -> Dic
             "mean_em": 0.0,
             "mean_precision": 0.0,
             "mean_recall": 0.0,
+            "mean_rouge_l": 0.0,
+            "mean_hit": 0.0,
             "avg_refinement": 0.0,
             "avg_planning": 0.0,
         }
@@ -295,19 +329,30 @@ def get_history_stats(mode: Optional[str] = None, db_path: str = DB_PATH) -> Dic
         "mean_recall": (row[5] or 0.0) * 100,
         "avg_refinement": round(row[6] or 0.0, 2),
         "avg_planning": round(row[7] or 0.0, 2),
+        "mean_rouge_l": (row[8] or 0.0) * 100,
+        "mean_hit": (row[9] or 0.0) * 100,
     }
 
 
-def get_mode_counts(db_path: str = DB_PATH) -> Dict[str, int]:
+def get_mode_counts(benchmark: Optional[str] = None, db_path: Optional[str] = None) -> Dict[str, int]:
     """Restituisce il conteggio delle esecuzioni suddivise per modalità di sistema."""
+    db_path = db_path or DB_PATH
     init_history_db(db_path)
     conn = sqlite3.connect(db_path)
     cursor = conn.cursor()
-    cursor.execute("""
-        SELECT LOWER(system_mode), COUNT(*) 
-        FROM query_runs 
-        GROUP BY LOWER(system_mode)
-    """)
+    if benchmark:
+        cursor.execute("""
+            SELECT LOWER(system_mode), COUNT(*)
+            FROM query_runs
+            WHERE UPPER(COALESCE(benchmark_name, 'HOTPOTQA')) = ?
+            GROUP BY LOWER(system_mode)
+        """, (str(benchmark).strip().upper(),))
+    else:
+        cursor.execute("""
+            SELECT LOWER(system_mode), COUNT(*) 
+            FROM query_runs 
+            GROUP BY LOWER(system_mode)
+        """)
     rows = cursor.fetchall()
     conn.close()
     counts = {"full": 0, "baseline": 0, "total": 0}
@@ -318,8 +363,31 @@ def get_mode_counts(db_path: str = DB_PATH) -> Dict[str, int]:
     return counts
 
 
-def seed_benchmark_runs(force_reseed: bool = False, db_path: str = DB_PATH) -> None:
+def get_benchmark_counts(db_path: Optional[str] = None) -> Dict[str, Dict[str, int]]:
+    """Restituisce il conteggio delle esecuzioni raggruppate per benchmark_name e system_mode."""
+    db_path = db_path or DB_PATH
+    init_history_db(db_path)
+    conn = sqlite3.connect(db_path)
+    cursor = conn.cursor()
+    cursor.execute("""
+        SELECT UPPER(COALESCE(benchmark_name, 'HOTPOTQA')), LOWER(system_mode), COUNT(*)
+        FROM query_runs
+        GROUP BY UPPER(COALESCE(benchmark_name, 'HOTPOTQA')), LOWER(system_mode)
+    """)
+    rows = cursor.fetchall()
+    conn.close()
+    out: Dict[str, Dict[str, int]] = {}
+    for bench, m, c in rows:
+        bucket = out.setdefault(bench, {"full": 0, "baseline": 0, "total": 0})
+        key = "baseline" if m in ("baseline", "local", "local_only", "kb_only") else "full"
+        bucket[key] += c
+        bucket["total"] += c
+    return out
+
+
+def seed_benchmark_runs(force_reseed: bool = False, db_path: Optional[str] = None) -> None:
     """Pre-popola il database con i risultati ufficiali del benchmark sui campioni di HotpotQA."""
+    db_path = db_path or DB_PATH
     init_history_db(db_path)
     conn = sqlite3.connect(db_path)
     cursor = conn.cursor()
@@ -362,6 +430,10 @@ def seed_benchmark_runs(force_reseed: bool = False, db_path: str = DB_PATH) -> N
                 feedback_history=r.get("feedback_history", ""),
                 execution_time_sec=r.get("execution_time_sec", 0.0),
                 system_mode=r.get("system_mode", "full"),
+                benchmark_name=r.get("benchmark_name", "HOTPOTQA"),
+                rouge_l=r.get("rouge_l"),
+                hit=r.get("hit"),
+                refiner_tools=r.get("refiner_tools", ""),
                 db_path=db_path
             )
         return

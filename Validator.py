@@ -28,7 +28,7 @@ class ValidatorDecision(BaseModel):
         description="CHAIN OF THOUGHT (concise, 1-2 sentences): Step-by-step justification for relevance, support, and routing."
     )
     query_complexity: Literal["simple", "complex", "already_decomposed"] = Field(
-        description="ADAPTIVE-RAG: 'simple' for single-entity/bridge lookup, 'complex' for multi-entity comparison needing decomposition, 'already_decomposed' for atomic sub-queries."
+        description="ADAPTIVE-RAG: 'simple' for well-formed single-entity or sequential bridge questions, 'complex' for queries whose FORM needs reformulation (multi-entity comparison, telegraphic keywords, noisy/ambiguous wording), 'already_decomposed' for refined sub-queries."
     )
     is_context_relevant: bool = Field(
         description="SELF-RAG (IsRel): True if retrieved context contains factual evidence about the target entities."
@@ -156,11 +156,26 @@ EVALUATION RULES:
 Return a single JSON object conforming strictly to the ValidatorDecision schema."""
     else:
         system_prompt = """You are the Semantic Routing Validator for an Agentic Information Retrieval system implementing Adaptive-RAG (Jeong et al., 2024), Self-RAG (Asai et al., 2023), and Reflexion (Shinn et al., 2023).
+You decide autonomously whether the query FORM must be reformulated by the Refiner before retrieval, or can go directly to the ReAct Planner.
 
 ROUTING RULES:
-1. 'route_to_refinement': Choose ONLY at Turn 0 (Refinement=0, Planning=0) when the question compares two independent entities (e.g. "Were X and Y of the same...", "Are X and Y both...", "Who is older, X or Y?") and needs decomposition into sub-queries.
-2. 'route_to_planning': Choose whenever no context has been retrieved yet and the query is atomic or a sequential bridge question, OR when sub-queries are already decomposed. NEVER choose 'finish' when no context has been retrieved!
-3. 'finish': Forbidden before retrieval. Only valid when a grounded Final Answer already exists.
+1. 'route_to_refinement' (only at Turn 0, i.e. Refinement=0 and Planning=0) when the wording of the query would hurt retrieval:
+   a. COMPARATIVE / PARALLEL: it compares two independent entities ("Were X and Y of the same...", "Are X and Y both...", "Who is older, X or Y?", "Which came first, X or Y?"). The Refiner will decompose it (Least-to-Most).
+   b. TELEGRAPHIC / KEYWORD: a very short keyword-style search query without a full question structure ("symptoms low blood sugar", "average cost roof replacement"). The Refiner will expand it (Query2doc).
+   c. NOISY / CONVERSATIONAL / AMBIGUOUS: it contains chit-chat, filler or vague references ("hey so who was that guy who painted the melting clocks lol"), OR it is under-specified and admits several readings because a year, season, edition, version or sport is missing ("who won the world cup", "when does the new season come out"). The Refiner will rewrite it into an explicit search-engine query (Rewrite-Retrieve-Read).
+2. 'route_to_planning' when the query is a well-formed, self-contained question, INCLUDING sequential multi-hop BRIDGE questions where one fact must be found before the next ("In which city was the author of the novel The Name of the Rose born?"): the ReAct Planner solves hops step by step, so do NOT refine them. Also choose it when the sub-queries were already refined or decomposed.
+3. 'finish': forbidden before retrieval. Only valid when a grounded Final Answer already exists.
+
+Keep query_complexity consistent with your routing: 'complex' for cases 1a/1b/1c, 'simple' for well-formed questions, 'already_decomposed' for refined sub-queries.
+
+EXAMPLES (Turn 0):
+- "Were Pablo Picasso and Henri Matisse of the same nationality?" -> route_to_refinement (comparative)
+- "Who was born first, Ada Lovelace or Charles Babbage?" -> route_to_refinement (comparative)
+- "In which city was the author of the novel The Name of the Rose born?" -> route_to_planning (bridge question)
+- "When did Marie Curie win her second Nobel Prize?" -> route_to_planning (well-formed atomic question)
+- "symptoms low blood sugar" -> route_to_refinement (telegraphic)
+- "hey quick question, the guy who painted the melting clocks, where was he from?" -> route_to_refinement (noisy/conversational)
+- "who won the world cup" -> route_to_refinement (ambiguous: year and sport are missing)
 
 Return a single JSON object conforming strictly to the ValidatorDecision schema."""
 
@@ -337,29 +352,35 @@ Verify strict factual support and issue your ValidatorDecision JSON."""
                 decision_obj.is_query_answered = True
                 act = "finish"
 
-        # 1. Regola Adaptive-RAG al Turno 0: instrada query comparative multi-entità al Refiner (Least-to-Most)
+        # --- GUARDRAIL STRUTTURALI (non decidono COSA fare: impediscono solo stati invalidi o loop) ---
+        # La scelta tra Refiner e Planner al Turno 0 resta all'LLM (Adaptive-RAG agentico).
         if num_ref == 0 and num_plan == 0:
-            if is_comparative_query(q):
-                print("      [ADAPTIVE-RAG ROUTING] Rilevata query comparativa multi-entità al turno 0. Instradamento al Refiner (Least-to-Most).")
-                act = "route_to_refinement"
-            else:
-                act = "route_to_planning"
+            if act == "route_to_refinement":
+                print(f"      [ADAPTIVE-RAG ROUTING] L'LLM ha classificato la query come '{decision_obj.query_complexity}': instradamento al Refiner.")
+            elif act == "route_to_planning":
+                print(f"      [ADAPTIVE-RAG ROUTING] L'LLM ha classificato la query come '{decision_obj.query_complexity}': instradamento diretto al Planner.")
 
-        # 2. Regola Post-Refinement: dopo il refinement iniziale, procedi obbligatoriamente al recupero nel Planner
-        elif num_ref > 0 and num_plan == 0:
-            print("      [POST-REFINEMENT ROUTING] Query già raffinata/decomposta. Instradamento obbligatorio al Planner.")
+        # Guardrail anti-loop: una query già raffinata non torna al Refiner prima di un retrieval
+        elif num_ref > 0 and num_plan == 0 and act != "route_to_planning":
+            print("      [POST-REFINEMENT GUARDRAIL] Query già raffinata/decomposta. Instradamento al Planner per il retrieval.")
             act = "route_to_planning"
 
-        # 3. Regola Self-RAG (IsSup): se non supportata e sotto il limite di planning, torna al Planner
+        # 3. Impedisci finish prematuro senza alcun ciclo di planning (nessuna evidenza recuperata).
+        #    Si usa la classificazione di complessità prodotta dall'LLM stesso, non una regex.
+        if act == "finish" and num_plan == 0:
+            act = "route_to_refinement" if (num_ref == 0 and decision_obj.query_complexity == "complex") else "route_to_planning"
+            print(f"      [GUARDRAIL] 'finish' non ammesso prima del retrieval: instradamento verso {act.upper()}.")
+
+        # 4. Regola Self-RAG (IsSup): se non supportata e sotto il limite di planning, torna al Planner
         if act == "finish" and not decision_obj.is_query_answered and num_plan < MAX_PLANNING:
             print("      [SELF-RAG VETO] Risposta non supportata dal contesto (IsSup=False). Reindirizzo al Planner!")
             act = "route_to_planning"
 
-        # 4. Impedisci finish prematuro senza alcun ciclo di planning
-        if act == "finish" and num_plan == 0:
-            act = "route_to_refinement" if (num_ref == 0 and is_comparative_query(q)) else "route_to_planning"
+        # 5. Il Refiner opera solo prima del retrieval: dopo un ciclo di planning si torna al Planner (Reflexion)
+        if act == "route_to_refinement" and num_plan > 0:
+            act = "route_to_planning"
 
-        # 5. Limiti massimi contro loop infiniti
+        # 6. Limiti massimi contro loop infiniti
         if act == "route_to_refinement" and num_ref >= MAX_REFINEMENT:
             print(f"      [LIMIT REACHED] Raggiunto limite refinement ({MAX_REFINEMENT}). Forzo passaggio a planning.")
             act = "route_to_planning"

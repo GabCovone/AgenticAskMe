@@ -2,6 +2,7 @@ import os
 import sqlite3
 import pickle
 import re
+import collections
 from typing import List, Dict, Optional
 from rank_bm25 import BM25Okapi
 
@@ -532,6 +533,15 @@ def search_index(query: str, top_k: int = 3) -> str:
     if not content_tokens:
         return f"Nessun risultato rilevante trovato nella Knowledge Base locale di Wikipedia per la query: '{query}'."
 
+    # Query2doc (q+ = concat({q} x 5, d')): i termini della query originale sono quelli ripetuti.
+    # Lo pseudo-documento serve al ranking BM25, ma la copertura minima si verifica solo sui termini originali.
+    coverage_tokens = content_tokens
+    if len(content_tokens) > 20:
+        tok_counts = collections.Counter(content_tokens)
+        repeated = [t for t, c in tok_counts.items() if c >= 3]
+        if repeated:
+            coverage_tokens = repeated
+
     scores = bm25.get_scores(content_tokens)
     ranked_indices = sorted(range(len(scores)), key=lambda i: scores[i], reverse=True)[:top_k]
     
@@ -544,8 +554,8 @@ def search_index(query: str, top_k: int = 3) -> str:
         text_lower = doc.get("text", "").lower()
         doc_full = f"{title_lower} {text_lower}"
 
-        matched_tokens = [t for t in content_tokens if t in doc_full]
-        coverage = len(matched_tokens) / len(content_tokens) if content_tokens else 0
+        matched_tokens = [t for t in coverage_tokens if t in doc_full]
+        coverage = len(matched_tokens) / len(coverage_tokens) if coverage_tokens else 0
 
         title_words = [tw for tw in re.sub(r"[^\w]", " ", title_lower).split() if len(tw) > 2 and tw not in STOPWORDS and tw not in GENERIC_WORDS]
         title_in_query = all(tw in content_tokens for tw in title_words) if title_words else _has_whole_entity(title_lower, query.lower())
@@ -623,12 +633,206 @@ def get_stats() -> Dict[str, any]:
     total_articles = cur.fetchone()[0]
     cur.execute("SELECT title, category FROM articles LIMIT 10")
     sample_titles = cur.fetchall()
+    cur.execute("SELECT category, COUNT(*) FROM articles GROUP BY category ORDER BY COUNT(*) DESC")
+    by_category = dict(cur.fetchall())
     conn.close()
     return {
         "db_path": DB_PATH,
         "total_articles": total_articles,
-        "sample_articles": sample_titles
+        "sample_articles": sample_titles,
+        "by_category": by_category,
     }
+
+
+# =====================================================================
+# DOCUMENTI DEI BENCHMARK AGGIUNTIVI (AmbigNQ, MS MARCO)
+# =====================================================================
+# I documenti vengono costruiti dalle collezioni ufficiali dei benchmark, non dalle risposte gold:
+# - MS MARCO: i passaggi candidati associati a ogni query (rilevanti e non rilevanti), cioe' la collezione
+#   su cui il benchmark e' definito. I passaggi non rilevanti fungono da distrattori.
+# - AmbigNQ: gli snippet di Wikipedia restituiti dalle ricerche degli annotatori (`used_queries`) e,
+#   opzionalmente, il testo degli articoli Wikipedia consultati (`viewed_doc_titles`, `nq_doc_title`).
+BENCHMARK_CATEGORY_PREFIX = "Benchmark:"
+MAX_DOC_CHARS = 1500
+
+
+def _clean_html(text: str) -> str:
+    import html
+    text = re.sub(r"<[^>]+>", "", str(text or ""))
+    text = html.unescape(text).replace("\xa0", " ")
+    text = re.sub(r"\s*\.\.\.\s*", " ... ", text)
+    return " ".join(text.split()).strip(" .")
+
+
+def _chunk_text(text: str, max_chars: int = MAX_DOC_CHARS) -> List[str]:
+    """Spezza un testo lungo in passaggi <= max_chars rispettando i confini di frase."""
+    sentences = re.split(r"(?<=[.!?])\s+", " ".join(str(text or "").split()))
+    chunks, cur = [], ""
+    for s in sentences:
+        if cur and len(cur) + len(s) + 1 > max_chars:
+            chunks.append(cur.strip())
+            cur = ""
+        cur = f"{cur} {s}" if cur else s
+    if cur.strip():
+        chunks.append(cur.strip()[:max_chars])
+    return chunks
+
+
+def _as_list(x) -> list:
+    if x is None:
+        return []
+    if isinstance(x, (str, bytes, dict)):
+        return [x]
+    try:
+        return list(x)
+    except TypeError:
+        return [x]
+
+
+def _url_to_title(url: str) -> str:
+    """Titolo leggibile dall'URL del passaggio MS MARCO (dominio + parole del percorso)."""
+    from urllib.parse import urlparse, unquote
+    try:
+        p = urlparse(str(url))
+        domain = p.netloc.lower().replace("www.", "")
+        words = re.split(r"[/_\-.?=&+]+", unquote(p.path))
+        words = [w for w in words if w and not w.isdigit() and w.lower() not in ("html", "htm", "php", "aspx", "asp", "index")]
+        slug = " ".join(words)[:70]
+        return f"{domain} - {slug}".strip(" -") if slug else domain or "MS MARCO passage"
+    except Exception:
+        return "MS MARCO passage"
+
+
+def build_msmarco_documents(examples) -> List[Dict[str, str]]:
+    """Converte righe MS MARCO v1.1 (`query_id`, `passages`) in documenti per la KB locale."""
+    docs: List[Dict[str, str]] = []
+    for ex in examples:
+        qid = ex.get("query_id", "")
+        passages = ex.get("passages", {}) or {}
+        texts = _as_list(passages.get("passage_text"))
+        urls = _as_list(passages.get("url"))
+        for k, text in enumerate(texts):
+            text = " ".join(str(text).split())
+            if not text:
+                continue
+            url = urls[k] if k < len(urls) else ""
+            docs.append({
+                "title": f"{_url_to_title(url)} [{qid}.{k}]",
+                "category": f"{BENCHMARK_CATEGORY_PREFIX} MS MARCO",
+                "text": text[:MAX_DOC_CHARS],
+            })
+    return docs
+
+
+def fetch_wikipedia_plaintext(title: str, timeout: int = 10) -> str:
+    """Scarica il testo completo (plain text) di un articolo Wikipedia. Restituisce '' se non disponibile."""
+    import json as _json
+    import urllib.parse
+    import urllib.request
+    url = (
+        "https://en.wikipedia.org/w/api.php?action=query&prop=extracts&explaintext=1&redirects=1"
+        f"&format=json&titles={urllib.parse.quote(title)}"
+    )
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "AgenticAskMeIR/1.0 (academic-ir-evaluation)"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = _json.loads(resp.read().decode("utf-8"))
+        for page in data.get("query", {}).get("pages", {}).values():
+            return page.get("extract", "") or ""
+    except Exception:
+        return ""
+    return ""
+
+
+def build_ambignq_documents(examples, fetch_wikipedia: bool = False, max_chunks_per_article: int = 8,
+                            sleep_s: float = 0.3) -> List[Dict[str, str]]:
+    """
+    Converte righe AmbigNQ (config 'full') in documenti per la KB locale:
+    1. Snippet di Wikipedia raggruppati per titolo (dalle ricerche degli annotatori in `used_queries`).
+    2. Se fetch_wikipedia=True, il testo degli articoli consultati, spezzato in passaggi.
+    """
+    import time as _time
+    snippets_by_title: Dict[str, List[str]] = {}
+    article_titles: List[str] = []
+    for ex in examples:
+        used = ex.get("used_queries", {}) or {}
+        for res in _as_list(used.get("results")):
+            if not isinstance(res, dict):
+                continue
+            titles, snips = _as_list(res.get("title")), _as_list(res.get("snippet"))
+            for t, s in zip(titles, snips):
+                t, s = _clean_html(t), _clean_html(s)
+                if t and s:
+                    lst = snippets_by_title.setdefault(t, [])
+                    if s not in lst:
+                        lst.append(s)
+        for t in _as_list(ex.get("viewed_doc_titles")) + _as_list(ex.get("nq_doc_title")):
+            t = str(t or "").strip()
+            if t and t not in article_titles:
+                article_titles.append(t)
+
+    docs: List[Dict[str, str]] = []
+    for title, snips in snippets_by_title.items():
+        for k, chunk in enumerate(_chunk_text(" ... ".join(snips))):
+            docs.append({
+                "title": title if k == 0 else f"{title} (snippets {k + 1})",
+                "category": f"{BENCHMARK_CATEGORY_PREFIX} AmbigNQ Snippets",
+                "text": chunk,
+            })
+
+    if fetch_wikipedia:
+        fetched = 0
+        for title in article_titles:
+            text = fetch_wikipedia_plaintext(title)
+            _time.sleep(sleep_s)
+            if not text:
+                continue
+            fetched += 1
+            # Rimuove le sezioni finali non informative
+            text = re.split(r"\n==\s*(?:See also|References|External links|Notes|Further reading)\s*==", text)[0]
+            text = re.sub(r"\n=+\s*([^=\n]+?)\s*=+\n", r"\n\1. ", text)
+            for k, chunk in enumerate(_chunk_text(text)[:max_chunks_per_article]):
+                docs.append({
+                    "title": f"{title} - Wikipedia part {k + 1}",
+                    "category": f"{BENCHMARK_CATEGORY_PREFIX} AmbigNQ Wikipedia",
+                    "text": chunk,
+                })
+        print(f"[LOCAL KB] Articoli Wikipedia scaricati per AmbigNQ: {fetched}/{len(article_titles)}")
+    return docs
+
+
+def remove_benchmark_documents(category_prefix: str = BENCHMARK_CATEGORY_PREFIX) -> int:
+    """Rimuove i documenti dei benchmark aggiuntivi (gli articoli seed restano intatti)."""
+    init_db()
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute("DELETE FROM articles WHERE category LIKE ?", (f"{category_prefix}%",))
+    removed = cur.rowcount
+    conn.commit()
+    conn.close()
+    _build_bm25_from_sqlite()
+    return removed
+
+
+def add_documents(docs: List[Dict[str, str]]) -> int:
+    """Inserisce in blocco documenti {'title','text','category'} e ricostruisce l'indice BM25 una sola volta."""
+    init_db()
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    inserted = 0
+    for d in docs:
+        title, text = str(d.get("title", "")).strip(), str(d.get("text", "")).strip()
+        if not title or not text:
+            continue
+        cur.execute(
+            "INSERT OR REPLACE INTO articles (title, category, text) VALUES (?, ?, ?)",
+            (title, d.get("category", "General"), text),
+        )
+        inserted += 1
+    conn.commit()
+    conn.close()
+    _build_bm25_from_sqlite()
+    return inserted
 
 if __name__ == "__main__":
     init_db()

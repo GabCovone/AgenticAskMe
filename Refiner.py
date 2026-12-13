@@ -156,8 +156,19 @@ def refiner_node(state: GraphState, llm) -> dict:
 
 OPERATIONAL RULES:
 1. EXACT ENTITY PRESERVATION: Copy every proper noun, band name, person name, film/album title, and place name character-for-character from the input query. NEVER alter or substitute entity words!
-2. COMPARATIVE DECOMPOSITION: When the query compares two entities (e.g. "Were X and Y of the same...", "Are X and Y both...", "Who is older, X or Y?"), set tool_name='decompose_query' and output 2 self-contained atomic sub_queries, one per entity.
-3. ATOMIC QUERIES: When a query already focuses on a single entity or sequential bridge lookup, set tool_name='keep_query_unchanged' with sub_queries=[] and rewritten_text=''.
+2. Choose exactly ONE tool per sub-query, based on the FORM of the query:
+   a. 'decompose_query' (Least-to-Most): the query compares or joins two independent entities ("Were X and Y of the same...", "Are X and Y both...", "Who is older, X or Y?"). Output 2 self-contained atomic sub_queries, one per entity, asking for the same attribute.
+   b. 'expand_query' (Query2doc): the query is a short telegraphic keyword query without a full question structure. In rewritten_text, write a passage that answers the given query (3-4 factual sentences): it will be concatenated to the original query to add relevant terms for retrieval.
+   c. 'rewrite_query' (Rewrite-Retrieve-Read): the query is conversational, noisy, or ambiguous/under-specified. In rewritten_text, write ONE concise search-engine query that removes filler, keeps every named entity, and makes the most likely interpretation explicit.
+   d. 'keep_query_unchanged': the query is already a well-formed atomic question or a sequential multi-hop bridge question (the Planner solves bridge hops step by step: do NOT decompose them). Use sub_queries=[] and rewritten_text=''.
+3. Leave sub_queries=[] unless you choose 'decompose_query', and rewritten_text='' unless you choose 'expand_query' or 'rewrite_query'.
+
+EXAMPLES:
+- "Were Pablo Picasso and Henri Matisse of the same nationality?" -> decompose_query, sub_queries=["What is the nationality of Pablo Picasso?", "What is the nationality of Henri Matisse?"]
+- "symptoms low blood sugar" -> expand_query, rewritten_text="Low blood sugar (hypoglycemia) occurs when blood glucose drops below normal levels. Common symptoms include shakiness, sweating, dizziness, hunger, irritability and confusion. Severe cases can cause seizures or loss of consciousness."
+- "hey quick question, the guy who painted the melting clocks, where was he from?" -> rewrite_query, rewritten_text="nationality of the painter of the melting clocks painting The Persistence of Memory"
+- "who won the world cup" -> rewrite_query, rewritten_text="winner of the most recent FIFA World Cup"
+- "In which city was the author of the novel The Name of the Rose born?" -> keep_query_unchanged
 
 Return a single JSON object conforming strictly to the RefinerDecision schema."""
 
@@ -255,22 +266,17 @@ Issue your RefinerDecision JSON."""
                 tools_used_global.add("keep_query_unchanged")
                 final_processed_queries.append(q)
 
-        elif is_comp and heuristic_subs:
-            # Garanzia Least-to-Most: se la query è comparativa ma il modello ha scelto keep_query_unchanged
-            print("   [REFINER] Applicazione garantita di Least-to-Most per query comparativa.")
-            invoked_subs = decompose_query.invoke({
-                "reflection": decision.reflection,
-                "reasoning": "Guaranteed Least-to-Most decomposition for comparative query.",
-                "sub_queries": heuristic_subs,
-            })
-            tools_used_global.add("decompose_query")
-            final_processed_queries.extend(invoked_subs)
-
         elif t_name == "rewrite_query" and decision.rewritten_text.strip():
             rw = clean_subquery_text(decision.rewritten_text)
-            # Impedisci che una riscrittura cancelli entità nominate tra virgolette o codici
+            # Guardrail di qualità: impedisci che una riscrittura cancelli entità nominate (virgolettate o con iniziale maiuscola)
             quoted_orig = re.findall(r'["\']([^"\']+)["\']', q)
-            if any(qo.lower() not in rw.lower() for qo in quoted_orig):
+            proper_orig = [
+                w.strip(".,?!;:'\"()") for w in q.split()[1:]
+                if w[:1].isupper() and len(w.strip(".,?!;:'\"()")) >= 2
+            ]
+            missing_proper = [w for w in proper_orig if w.lower() not in rw.lower()]
+            if any(qo.lower() not in rw.lower() for qo in quoted_orig) or (proper_orig and len(missing_proper) > len(proper_orig) / 2):
+                print("   [REFINER] Guardrail entità: la riscrittura perdeva entità nominate, mantengo la query originale.")
                 rw = q
             invoked_rw = rewrite_query.invoke({
                 "reflection": decision.reflection,
@@ -314,4 +320,6 @@ Issue your RefinerDecision JSON."""
     return {
         "current_query": final_query_str,
         "num_refinement": num_ref + 1,
+        # Traccia dei tool di refinement scelti (diagnostica per i benchmark: Tool Selection Rate)
+        "refiner_tools": list(state.get("refiner_tools", []) or []) + sorted(tools_used_global),
     }

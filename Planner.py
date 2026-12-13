@@ -581,6 +581,54 @@ def preserve_hop0_anchors(original_subquery: str, candidate_query: str) -> str:
     return candidate_query
 
 
+# --- QUERY2DOC (Wang et al., 2023): uso dello pseudo-documento generato dal Refiner ---
+Q2D_MARKER = "[Expanded Context]:"
+
+_Q2D_STOPWORDS = {
+    "the", "and", "for", "are", "was", "were", "with", "that", "this", "from", "which", "their", "they",
+    "have", "has", "had", "been", "being", "into", "also", "such", "than", "then", "there", "these",
+    "those", "when", "where", "while", "what", "who", "whom", "whose", "how", "why", "can", "could",
+    "would", "should", "will", "may", "might", "about", "after", "before", "between", "during", "over",
+    "under", "most", "more", "many", "some", "other", "its", "his", "her", "them", "very", "often",
+    "usually", "generally", "typically", "include", "includes", "including", "known", "called",
+}
+
+
+def split_query2doc(query: str) -> Tuple[str, str]:
+    """Separa la query originale dallo pseudo-documento Query2doc appeso dal Refiner (se presente)."""
+    if isinstance(query, str) and Q2D_MARKER in query:
+        base, pseudo = query.split(Q2D_MARKER, 1)
+        return base.strip(), pseudo.strip()
+    return (query or "").strip(), ""
+
+
+def build_query2doc_search_query(base: str, pseudo_doc: str, target: str = "web", n_repeat: int = 5, max_terms: int = 6) -> str:
+    """
+    Costruisce la query espansa q+ secondo Query2doc:
+    - target='sparse' (BM25): q+ = concat({q} x n, d') con n=5, come nell'Eq. (1) del paper.
+    - target='web' (Wikipedia API / motore di ricerca): una query di 100+ parole degrada i motori web,
+      quindi si concatena a q solo un numero limitato di termini salienti di d' non gia' presenti in q.
+    """
+    if not pseudo_doc:
+        return base
+    if target == "sparse":
+        return " ".join([base] * n_repeat + [pseudo_doc])
+    base_tokens = {w.lower() for w in re.findall(r"\w+", base)}
+    terms: List[str] = []
+    counts: Dict[str, int] = {}
+    for w in re.findall(r"[A-Za-zÀ-ÖØ-öø-ÿ][\w'-]{3,}", pseudo_doc):
+        wl = w.lower()
+        if wl in _Q2D_STOPWORDS or wl in base_tokens:
+            continue
+        if wl not in counts:
+            terms.append(wl)
+            counts[wl] = 0
+        counts[wl] += 1
+    # Ordina per frequenza nello pseudo-documento (a parita', ordine di prima apparizione)
+    ranked = sorted(terms, key=lambda t: -counts[t])[:max_terms]
+    return f"{base} {' '.join(ranked)}".strip()
+
+
 def is_polar_question(query: str) -> bool:
     """
     Strictly identifies Yes/No polar questions while excluding Wh-questions
@@ -726,8 +774,13 @@ def planner_node(state: GraphState, llm) -> dict:
     ]
 
     # --- FASE A: RETRIEVAL ADATTIVO E MULTI-HOP (REACT + IRCOT) ---
-    for i, query in enumerate(queries):
+    for i, raw_query in enumerate(queries):
+        # Query2doc: separa la query originale dallo pseudo-documento generato dal Refiner.
+        # Lo pseudo-documento serve SOLO al retrieval (espansione), non viene mostrato al reader.
+        query, pseudo_doc = split_query2doc(raw_query)
         print(f"\n[PLANNER] Step {i+1}/{len(queries)}: Risoluzione della query -> '{query}'")
+        if pseudo_doc:
+            print(f"   [PLANNER] [Query2doc] Pseudo-documento disponibile per l'espansione ({len(pseudo_doc.split())} parole).")
         step_context = ""
         has_seed = any(se in query.lower() for se in seed_entities)
 
@@ -774,15 +827,25 @@ Return your AdaptiveStrategy JSON."""
         except Exception as e:
             print(f"   [PLANNER WARNING] Fallback Adaptive-RAG: {e}")
 
-        # Regole strutturali Adaptive-RAG:
-        # - Domande già decomposte dal Refiner in sotto-query atomiche (len > 1) usano single_retrieval simmetrico e veloce.
-        # - Domande singole non decomposte (len == 1) usano multi_step per consentire il salto bridge Hop 1 -> Hop 2.
-        if len(queries) > 1 and num_plan == 0:
+        # Adaptive-RAG agentico: la strategia scelta dall'LLM viene rispettata.
+        # Guardrail (non semantici):
+        # - 'internal_knowledge' non ha un ramo di esecuzione: il Validator Self-RAG richiede evidenze recuperate
+        #   per il grounding, quindi viene eseguito comunque un retrieval singolo di verifica.
+        # - Escalation Reflexion: se un ciclo precedente è stato bocciato dal Validator, una query singola non
+        #   decomposta passa a 'multi_step' invece di ripetere lo stesso retrieval singolo fallito.
+        if strategy == "internal_knowledge":
+            print("   [PLANNER] 'internal_knowledge' richiede comunque evidenze per il grounding Self-RAG: eseguo single_retrieval.")
             strategy = "single_retrieval"
-        elif len(queries) == 1 and strategy != "multi_step":
+        if num_plan > 0 and len(queries) == 1 and strategy == "single_retrieval":
+            print("   [PLANNER] [Reflexion Escalation] Tentativo precedente respinto: passo da single_retrieval a multi_step.")
             strategy = "multi_step"
 
         effective_hop0_query = query if num_plan == 0 else preserve_hop0_anchors(query, search_term)
+        # Query2doc (Wang et al., 2023): q+ = concat({q} x 5, d') per BM25; per il Web si aggiungono i termini salienti di d'.
+        hop0_local = build_query2doc_search_query(effective_hop0_query, pseudo_doc, target="sparse")
+        hop0_web = build_query2doc_search_query(effective_hop0_query, pseudo_doc, target="web")
+        if pseudo_doc:
+            print(f"   [PLANNER] [Query2doc] Query espansa (Web): '{hop0_web}'")
         current_mode = state.get("retrieval_mode", RETRIEVAL_MODE).lower()
         effective_mode = "baseline" if current_mode in ("baseline", "local", "local_only", "kb_only") else "full"
         source_display = "LOCAL_KB (BASELINE)" if effective_mode == "baseline" else retrieval_source.upper()
@@ -794,15 +857,15 @@ Return your AdaptiveStrategy JSON."""
                 tool_result = ""
                 if effective_mode == "baseline":
                     print("      [BASELINE ACTIVE] Retrieval vincolato esclusivamente alla Knowledge Base locale.")
-                    tool_result = local_kb_search.invoke({"query": effective_hop0_query})
+                    tool_result = local_kb_search.invoke({"query": hop0_local})
                 else:
                     if retrieval_source in ("local_kb", "both"):
-                        tool_result = local_kb_search.invoke({"query": effective_hop0_query})
+                        tool_result = local_kb_search.invoke({"query": hop0_local})
                     if retrieval_source in ("web", "both") or "Nessun risultato rilevante" in tool_result:
                         if tool_result and "Nessun risultato rilevante" in tool_result:
                             print("      [PLANNER] Nessun match locale. Fallback automatico su Web Search...")
                             tool_result = ""
-                        web_res = web_search.invoke({"query": effective_hop0_query})
+                        web_res = web_search.invoke({"query": hop0_web})
                         tool_result = f"{tool_result}\n{web_res}".strip() if tool_result else web_res
 
                 tool_result = tool_result[:2400]
@@ -900,18 +963,23 @@ Return a single JSON object conforming strictly to the ReActStep schema."""
                         break
                     executed_queries.append(s_query)
 
+                    # Al primo hop, se il Refiner ha prodotto uno pseudo-documento, usa le query espanse Query2doc
+                    use_q2d = bool(pseudo_doc) and s_query == effective_hop0_query
+                    local_q = hop0_local if use_q2d else s_query
+                    web_q = hop0_web if use_q2d else s_query
+
                     if effective_mode == "baseline":
                         print(f"      [ReAct Action (Baseline Mode)]: local_kb_search vincolato -> '{s_query}'")
-                        t_res = local_kb_search.invoke({"query": s_query})
+                        t_res = local_kb_search.invoke({"query": local_q})
                     elif step_obj.action == "local_kb_search" and has_seed:
                         print(f"      [ReAct Action]: local_kb_search -> '{s_query}'")
-                        t_res = local_kb_search.invoke({"query": s_query})
+                        t_res = local_kb_search.invoke({"query": local_q})
                         if "Nessun risultato rilevante" in t_res:
                             print("         [PLANNER] Nessun match locale. Fallback automatico su web_search...")
-                            t_res = web_search.invoke({"query": s_query})
+                            t_res = web_search.invoke({"query": web_q})
                     else:
-                        print(f"      [ReAct Action]: web_search -> '{s_query}'")
-                        t_res = web_search.invoke({"query": s_query})
+                        print(f"      [ReAct Action]: web_search -> '{web_q}'")
+                        t_res = web_search.invoke({"query": web_q})
 
                     # Cap ampia (2400 char) per preservare tutti i 3 risultati Wikipedia senza troncamento prematuro
                     t_res = t_res[:2400]
