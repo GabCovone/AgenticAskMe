@@ -40,7 +40,7 @@ class ValidatorDecision(BaseModel):
         description="Actionable instructions for the next node (e.g. which entity or fact is still missing)."
     )
     next_action: Literal["route_to_refinement", "route_to_planning", "finish"] = Field(
-        description="Routing target: 'route_to_refinement', 'route_to_planning', or 'finish'."
+        description="Routing target: at Turn 0 MUST be 'route_to_refinement' when query_complexity is 'complex' and 'route_to_planning' when 'simple'; 'finish' only after grounded retrieval."
     )
 
 
@@ -400,10 +400,15 @@ Verify strict factual support and issue your ValidatorDecision JSON."""
                 decision_obj.is_query_answered = True
                 act = "finish"
 
-        # --- GUARDRAIL STRUTTURALI (non decidono COSA fare: impediscono solo stati invalidi o loop) ---
-        # La scelta tra Refiner e Planner al Turno 0 resta all'LLM (Adaptive-RAG agentico).
+        # --- GUARDRAIL STRUTTURALI & COERENZA INTERNA ADAPTIVE-RAG ---
+        # La decisione al Turno 0 resta al 100% dell'LLM (nessuna regex):
+        # se l'LLM stesso ha classificato query_complexity='complex' ma ha scritto 'route_to_planning'
+        # in next_action per incoerenza tra campi JSON, si rispetta la sua classificazione Adaptive-RAG.
         if num_ref == 0 and num_plan == 0:
-            if act == "route_to_refinement":
+            if decision_obj.query_complexity == "complex" and act != "route_to_refinement":
+                print("      [ADAPTIVE-RAG CONSISTENCY] L'LLM ha classificato query_complexity='complex': allineo next_action a ROUTE_TO_REFINEMENT.")
+                act = "route_to_refinement"
+            elif act == "route_to_refinement":
                 print(f"      [ADAPTIVE-RAG ROUTING] L'LLM ha classificato la query come '{decision_obj.query_complexity}': instradamento al Refiner.")
             elif act == "route_to_planning":
                 print(f"      [ADAPTIVE-RAG ROUTING] L'LLM ha classificato la query come '{decision_obj.query_complexity}': instradamento diretto al Planner.")
