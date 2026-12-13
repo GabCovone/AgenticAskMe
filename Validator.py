@@ -2,7 +2,7 @@ import re
 import sys
 from typing import Literal, Optional
 from pydantic import BaseModel, Field
-from langchain_core.messages import SystemMessage, HumanMessage, AIMessage
+from langchain_core.messages import SystemMessage, HumanMessage
 from state import GraphState, invoke_structured_json
 
 if hasattr(sys.stdout, "reconfigure"):
@@ -16,31 +16,51 @@ MAX_REFINEMENT = 4
 MAX_PLANNING = 4
 
 
+REFINEMENT_CATEGORIES = {
+    "comparative_two_entities",
+    "telegraphic_keywords",
+    "noisy_or_ambiguous",
+}
+
+
 # --- SCHEMA DI DECISIONE SEMANTICA (SELF-RAG + ADAPTIVE-RAG + REFLEXION) ---
 # Nota sull'ordine dei campi: reflection e reasoning precedono i token booleani e next_action
 # per garantire Chain-of-Thought prima della decisione durante il campionamento GBNF.
 class ValidatorDecision(BaseModel):
     """Semantic validation, Self-RAG critique, and Adaptive-RAG routing decision."""
     reflection: str = Field(
-        description="REFLEXION (concise, 1 sentence): Verbal critique of past iterations, missing entities, or hallucinations."
+        description="REFLEXION (concise, 1 sentence): Verbal critique of the query structure or past iteration."
     )
     reasoning: str = Field(
-        description="CHAIN OF THOUGHT (concise, 1-2 sentences): Step-by-step justification for relevance, support, and routing."
+        description="CHAIN OF THOUGHT (concise, 1-2 sentences): Step-by-step justification for the query category, relevance, support, and routing."
     )
-    query_complexity: Literal["simple", "complex", "already_decomposed"] = Field(
-        description="ADAPTIVE-RAG: 'simple' for well-formed single-entity or sequential bridge questions, 'complex' for queries whose FORM needs reformulation (multi-entity comparison, telegraphic keywords, noisy/ambiguous wording), 'already_decomposed' for refined sub-queries."
+    query_complexity: Literal[
+        "comparative_two_entities",
+        "telegraphic_keywords",
+        "noisy_or_ambiguous",
+        "bridge_or_factual",
+        "already_refined",
+    ] = Field(
+        description=(
+            "ADAPTIVE-RAG query category: "
+            "'comparative_two_entities' ONLY when comparing TWO named entities on a shared trait or ranking them ('Were A and B of the same...?', 'Are A and B both...?', 'Who is older, A or B?'); "
+            "'telegraphic_keywords' for short keyword-only search strings without question grammar; "
+            "'noisy_or_ambiguous' for conversational filler or under-specified/ambiguous questions missing year/edition/scope; "
+            "'bridge_or_factual' for ANY well-formed single-entity, descriptive, or sequential multi-hop bridge question; "
+            "'already_refined' when sub-queries were already refined."
+        )
     )
     is_context_relevant: bool = Field(
         description="SELF-RAG (IsRel): True if retrieved context contains factual evidence about the target entities."
     )
     is_query_answered: bool = Field(
-        description="SELF-RAG (IsSup): True if the proposed answer directly resolves the question and is factually supported by retrieved evidence. For Yes/No questions, 'no' is True when evidence confirms the entities differ in the requested property. False if unsupported, circular, or wrong entity type."
+        description="SELF-RAG (IsSup): True if the proposed answer directly resolves the question and is factually supported by retrieved evidence."
     )
     feedback: str = Field(
         description="Actionable instructions for the next node (e.g. which entity or fact is still missing)."
     )
     next_action: Literal["route_to_refinement", "route_to_planning", "finish"] = Field(
-        description="Routing target: at Turn 0 MUST be 'route_to_refinement' when query_complexity is 'complex' and 'route_to_planning' when 'simple'; 'finish' only after grounded retrieval."
+        description="Routing target: 'route_to_refinement' for comparative_two_entities / telegraphic_keywords / noisy_or_ambiguous at Turn 0; 'route_to_planning' for bridge_or_factual / already_refined; 'finish' only after grounded retrieval."
     )
 
 
@@ -91,17 +111,17 @@ def _text_fallback_decision(content_resp: str, evaluating_final_synthesis: bool)
         return ValidatorDecision(
             reflection="Text fallback indicates query decomposition/refinement.",
             reasoning="Extracted refinement routing intent.",
-            query_complexity="complex",
+            query_complexity="comparative_two_entities",
             is_context_relevant=False,
             is_query_answered=False,
-            feedback="Decompose comparative query into atomic sub-queries.",
+            feedback="Refine query before retrieval.",
             next_action="route_to_refinement",
         )
     if "route_to_planning" in content_resp.lower() or "to planning" in sanitized:
         return ValidatorDecision(
             reflection="Text fallback indicates retrieval planning.",
             reasoning="Extracted planning routing intent.",
-            query_complexity="simple",
+            query_complexity="bridge_or_factual",
             is_context_relevant=False,
             is_query_answered=False,
             feedback="Retrieve factual evidence.",
@@ -111,7 +131,7 @@ def _text_fallback_decision(content_resp: str, evaluating_final_synthesis: bool)
         return ValidatorDecision(
             reflection="Text fallback indicates synthesis evaluation completed.",
             reasoning="Extracted finish intent during final synthesis check.",
-            query_complexity="simple",
+            query_complexity="bridge_or_factual",
             is_context_relevant=True,
             is_query_answered=True,
             feedback="Answer verified.",
@@ -156,27 +176,28 @@ EVALUATION RULES:
 Return a single JSON object conforming strictly to the ValidatorDecision schema."""
     else:
         system_prompt = """You are the Semantic Routing Validator for an Agentic Information Retrieval system implementing Adaptive-RAG (Jeong et al., 2024), Self-RAG (Asai et al., 2023), and Reflexion (Shinn et al., 2023).
-You decide autonomously whether the query FORM must be reformulated by the Refiner before retrieval, or can go directly to the ReAct Planner.
+Classify the query into one of the 5 `query_complexity` categories and choose `next_action`.
 
-ROUTING RULES:
-1. 'route_to_refinement' (only at Turn 0, i.e. Refinement=0 and Planning=0) when the wording of the query would hurt retrieval:
-   a. COMPARATIVE / PARALLEL: it compares two independent entities ("Were X and Y of the same...", "Are X and Y both...", "Who is older, X or Y?", "Which came first, X or Y?"). The Refiner will decompose it (Least-to-Most).
-   b. TELEGRAPHIC / KEYWORD: a very short keyword-style search query without a full question structure ("symptoms low blood sugar", "average cost roof replacement"). The Refiner will expand it (Query2doc).
-   c. NOISY / CONVERSATIONAL / AMBIGUOUS: it contains chit-chat, filler or vague references ("hey so who was that guy who painted the melting clocks lol"), OR it is under-specified and admits several readings because a year, season, edition, version or sport is missing ("who won the world cup", "when does the new season come out"). The Refiner will rewrite it into an explicit search-engine query (Rewrite-Retrieve-Read).
-2. 'route_to_planning' when the query is a well-formed, self-contained question, INCLUDING sequential multi-hop BRIDGE questions where one fact must be found before the next ("In which city was the author of the novel The Name of the Rose born?"): the ReAct Planner solves hops step by step, so do NOT refine them. Also choose it when the sub-queries were already refined or decomposed.
-3. 'finish': forbidden before retrieval. Only valid when a grounded Final Answer already exists.
+CATEGORY DEFINITIONS AND ROUTING:
+1. 'comparative_two_entities' -> 'route_to_refinement' (Turn 0 only):
+   The question explicitly names TWO distinct entities and compares them or asks if they share a property:
+   - "Were [Entity A] and [Entity B] of the same [property]?"
+   - "Are [Entity A] and [Entity B] located in the same [place]?"
+   - "Are [Entity A] and [Entity B] both [property]?"
+   - "Who is older / taller / larger, [Entity A] or [Entity B]?"
+2. 'telegraphic_keywords' -> 'route_to_refinement' (Turn 0 only):
+   A short keyword-style search phrase (2-6 words) with NO question grammar (e.g. "[topic] [attribute] average", "symptoms [condition]").
+3. 'noisy_or_ambiguous' -> 'route_to_refinement' (Turn 0 only):
+   Contains conversational filler/chit-chat OR is under-specified/ambiguous because key context (year, season, edition, sport, version) is missing.
+4. 'bridge_or_factual' -> 'route_to_planning':
+   ANY well-formed question about a single target, including:
+   - Sequential multi-hop BRIDGE questions (e.g. "What [position] was held by the [person] who [acted] in [Work]?", "The director of [Film] is based in what city?"). Even though a bridge question is multi-hop, it is NOT a parallel comparison of two named entities -> ALWAYS classify as 'bridge_or_factual' and route to 'route_to_planning'!
+   - Descriptive identification questions (e.g. "What [genre] series, described as [clues], has [feature]?").
+   - Direct factual questions.
+5. 'already_refined' -> 'route_to_planning':
+   Sub-queries that were already refined (Refinement Count > 0).
 
-Keep query_complexity consistent with your routing: 'complex' for cases 1a/1b/1c, 'simple' for well-formed questions, 'already_decomposed' for refined sub-queries.
-
-EXAMPLES (Turn 0):
-- "Were Pablo Picasso and Henri Matisse of the same nationality?" -> route_to_refinement (comparative)
-- "Who was born first, Ada Lovelace or Charles Babbage?" -> route_to_refinement (comparative)
-- "In which city was the author of the novel The Name of the Rose born?" -> route_to_planning (bridge question)
-- "When did Marie Curie win her second Nobel Prize?" -> route_to_planning (well-formed atomic question)
-- "symptoms low blood sugar" -> route_to_refinement (telegraphic)
-- "hey quick question, the guy who painted the melting clocks, where was he from?" -> route_to_refinement (noisy/conversational)
-- "who won the world cup" -> route_to_refinement (ambiguous: year and sport are missing)
-
+CRITICAL: NEVER choose 'finish' before retrieval (Planning Count = 0).
 Return a single JSON object conforming strictly to the ValidatorDecision schema."""
 
     eval_context = context[:3000] if context else "No context retrieved yet."
@@ -208,61 +229,13 @@ Verify strict factual support and issue your ValidatorDecision JSON."""
         decision_obj = None
         content_resp = ""
         try:
-            msgs = [SystemMessage(content=system_prompt)]
-            # Few-shot JSON multi-turn al Turno 0 (100% agentico, zero override deterministici):
-            # guida il ragionamento del modello 12B nel distinguere comparative/telegrafiche/ambigue vs bridge.
-            if not evaluating_final_synthesis and num_ref == 0 and num_plan == 0:
-                few_shot_pairs = [
-                    (
-                        "Original User Request: 'Were Pablo Picasso and Henri Matisse of the same nationality?'\n"
-                        "Sub-Query under evaluation: 'Were Pablo Picasso and Henri Matisse of the same nationality?'\n"
-                        "Current Retrieved Context:\nNo context retrieved yet.\n\n"
-                        "Metrics: Refinement Count=0/4, Planning Count=0/4\n\nIssue your ValidatorDecision JSON.",
-                        '{"reflection": "Comparative question asking whether two separate people share a trait.", '
-                        '"reasoning": "This query compares two independent entities (Pablo Picasso and Henri Matisse) on nationality. Finding each person\'s nationality separately requires Least-to-Most decomposition in the Refiner.", '
-                        '"query_complexity": "complex", "is_context_relevant": false, "is_query_answered": false, '
-                        '"feedback": "Decompose into two atomic sub-queries, one for each entity.", "next_action": "route_to_refinement"}',
-                    ),
-                    (
-                        "Original User Request: 'In which city was the author of the novel The Name of the Rose born?'\n"
-                        "Sub-Query under evaluation: 'In which city was the author of the novel The Name of the Rose born?'\n"
-                        "Current Retrieved Context:\nNo context retrieved yet.\n\n"
-                        "Metrics: Refinement Count=0/4, Planning Count=0/4\n\nIssue your ValidatorDecision JSON.",
-                        '{"reflection": "Well-formed sequential multi-hop bridge question.", '
-                        '"reasoning": "This is a single sequential bridge question (find author -> find birth city), not a parallel comparison. The ReAct Planner should solve it step by step directly.", '
-                        '"query_complexity": "simple", "is_context_relevant": false, "is_query_answered": false, '
-                        '"feedback": "Execute sequential ReAct multi-hop retrieval.", "next_action": "route_to_planning"}',
-                    ),
-                    (
-                        "Original User Request: 'symptoms low blood sugar'\n"
-                        "Sub-Query under evaluation: 'symptoms low blood sugar'\n"
-                        "Current Retrieved Context:\nNo context retrieved yet.\n\n"
-                        "Metrics: Refinement Count=0/4, Planning Count=0/4\n\nIssue your ValidatorDecision JSON.",
-                        '{"reflection": "Short telegraphic keyword query without full question structure.", '
-                        '"reasoning": "Telegraphic keyword queries benefit from Query2doc semantic expansion in the Refiner before retrieval.", '
-                        '"query_complexity": "complex", "is_context_relevant": false, "is_query_answered": false, '
-                        '"feedback": "Expand telegraphic query with Query2doc.", "next_action": "route_to_refinement"}',
-                    ),
-                    (
-                        "Original User Request: 'who won the world cup'\n"
-                        "Sub-Query under evaluation: 'who won the world cup'\n"
-                        "Current Retrieved Context:\nNo context retrieved yet.\n\n"
-                        "Metrics: Refinement Count=0/4, Planning Count=0/4\n\nIssue your ValidatorDecision JSON.",
-                        '{"reflection": "Under-specified and ambiguous query missing year and sport.", '
-                        '"reasoning": "This query is ambiguous and needs Rewrite-Retrieve-Read reformulation in the Refiner to become an explicit search query.", '
-                        '"query_complexity": "complex", "is_context_relevant": false, "is_query_answered": false, '
-                        '"feedback": "Rewrite ambiguous query into an explicit search query.", "next_action": "route_to_refinement"}',
-                    ),
-                ]
-                for fs_u, fs_a in few_shot_pairs:
-                    msgs.append(HumanMessage(content=fs_u))
-                    msgs.append(AIMessage(content=fs_a))
-            msgs.append(HumanMessage(content=user_prompt))
-
             decision_obj, content_resp = invoke_structured_json(
                 llm,
                 ValidatorDecision,
-                msgs,
+                [
+                    SystemMessage(content=system_prompt),
+                    HumanMessage(content=user_prompt),
+                ],
             )
             if decision_obj is None and content_resp:
                 decision_obj = _text_fallback_decision(content_resp, evaluating_final_synthesis)
@@ -270,7 +243,7 @@ Verify strict factual support and issue your ValidatorDecision JSON."""
             print(f"[VALIDATOR ERROR] Errore inferenza: {e}")
             decision_obj = None
 
-        # Fallback deterministico di sicurezza
+        # Fallback deterministico di sicurezza (solo se il JSON fallisce completamente)
         if not decision_obj:
             print("[VALIDATOR] Applico fallback deterministico di sicurezza.")
             if evaluating_final_synthesis:
@@ -278,7 +251,7 @@ Verify strict factual support and issue your ValidatorDecision JSON."""
                 decision_obj = ValidatorDecision(
                     reflection="Deterministic evaluation of synthesized answer against retrieved context.",
                     reasoning="Checking answer substance and evidence presence.",
-                    query_complexity="simple",
+                    query_complexity="bridge_or_factual",
                     is_context_relevant=has_ev,
                     is_query_answered=has_ev,
                     feedback="Answer verified." if has_ev else "Missing supporting evidence in retrieved context.",
@@ -290,7 +263,7 @@ Verify strict factual support and issue your ValidatorDecision JSON."""
                 decision_obj = ValidatorDecision(
                     reflection="Initial routing assessment.",
                     reasoning="Routing based on query structure and retrieval state.",
-                    query_complexity="complex" if comp else ("already_decomposed" if len(queries) > 1 else "simple"),
+                    query_complexity="comparative_two_entities" if comp else ("already_refined" if len(queries) > 1 else "bridge_or_factual"),
                     is_context_relevant=bool(context),
                     is_query_answered=False,
                     feedback="Decompose comparative query." if next_act == "route_to_refinement" else "Execute retrieval plan.",
@@ -400,18 +373,17 @@ Verify strict factual support and issue your ValidatorDecision JSON."""
                 decision_obj.is_query_answered = True
                 act = "finish"
 
-        # --- GUARDRAIL STRUTTURALI & COERENZA INTERNA ADAPTIVE-RAG ---
-        # La decisione al Turno 0 resta al 100% dell'LLM (nessuna regex):
-        # se l'LLM stesso ha classificato query_complexity='complex' ma ha scritto 'route_to_planning'
-        # in next_action per incoerenza tra campi JSON, si rispetta la sua classificazione Adaptive-RAG.
+        # --- ROUTING ADAPTIVE-RAG BASATO SULLA CATEGORIA PREDETTA DALL'LLM ---
+        # La classificazione `query_complexity` è prodotta al 100% dall'LLM (nessuna regex):
+        # - comparative_two_entities / telegraphic_keywords / noisy_or_ambiguous -> route_to_refinement
+        # - bridge_or_factual / already_refined -> route_to_planning
         if num_ref == 0 and num_plan == 0:
-            if decision_obj.query_complexity == "complex" and act != "route_to_refinement":
-                print("      [ADAPTIVE-RAG CONSISTENCY] L'LLM ha classificato query_complexity='complex': allineo next_action a ROUTE_TO_REFINEMENT.")
+            if decision_obj.query_complexity in REFINEMENT_CATEGORIES:
                 act = "route_to_refinement"
-            elif act == "route_to_refinement":
-                print(f"      [ADAPTIVE-RAG ROUTING] L'LLM ha classificato la query come '{decision_obj.query_complexity}': instradamento al Refiner.")
-            elif act == "route_to_planning":
-                print(f"      [ADAPTIVE-RAG ROUTING] L'LLM ha classificato la query come '{decision_obj.query_complexity}': instradamento diretto al Planner.")
+                print(f"      [ADAPTIVE-RAG ROUTING] Categoria LLM '{decision_obj.query_complexity}': instradamento al Refiner.")
+            else:
+                act = "route_to_planning"
+                print(f"      [ADAPTIVE-RAG ROUTING] Categoria LLM '{decision_obj.query_complexity}': instradamento diretto al Planner.")
 
         # Guardrail anti-loop: una query già raffinata non torna al Refiner prima di un retrieval
         elif num_ref > 0 and num_plan == 0 and act != "route_to_planning":
@@ -419,9 +391,8 @@ Verify strict factual support and issue your ValidatorDecision JSON."""
             act = "route_to_planning"
 
         # 3. Impedisci finish prematuro senza alcun ciclo di planning (nessuna evidenza recuperata).
-        #    Si usa la classificazione di complessità prodotta dall'LLM stesso, non una regex.
         if act == "finish" and num_plan == 0:
-            act = "route_to_refinement" if (num_ref == 0 and decision_obj.query_complexity == "complex") else "route_to_planning"
+            act = "route_to_refinement" if (num_ref == 0 and decision_obj.query_complexity in REFINEMENT_CATEGORIES) else "route_to_planning"
             print(f"      [GUARDRAIL] 'finish' non ammesso prima del retrieval: instradamento verso {act.upper()}.")
 
         # 4. Regola Self-RAG (IsSup): se non supportata e sotto il limite di planning, torna al Planner
@@ -443,7 +414,7 @@ Verify strict factual support and issue your ValidatorDecision JSON."""
 
         actions.append(act)
         if decision_obj.feedback:
-            feedbacks.append(f"Validator feedback for '{q}': {decision_obj.feedback}")
+            feedbacks.append(f"Validator [{decision_obj.query_complexity}] feedback for '{q}': {decision_obj.feedback}")
             if decision_obj.reflection:
                 feedbacks.append(f"Reflection: {decision_obj.reflection}")
 

@@ -7,7 +7,7 @@ import warnings
 from typing import Any, Dict, List, Literal, Optional, Set
 from pydantic import BaseModel, Field
 from langchain_core.tools import tool
-from langchain_core.messages import SystemMessage, HumanMessage, AIMessage
+from langchain_core.messages import SystemMessage, HumanMessage
 from state import GraphState, invoke_structured_json
 
 warnings.filterwarnings("ignore")
@@ -155,20 +155,13 @@ def refiner_node(state: GraphState, llm) -> dict:
 - Direct passthrough via 'keep_query_unchanged'
 
 OPERATIONAL RULES:
-1. EXACT ENTITY PRESERVATION: Copy every proper noun, band name, person name, film/album title, and place name character-for-character from the input query. NEVER alter or substitute entity words!
-2. Choose exactly ONE tool per sub-query, based on the FORM of the query:
-   a. 'decompose_query' (Least-to-Most): the query compares or joins two independent entities ("Were X and Y of the same...", "Are X and Y both...", "Who is older, X or Y?"). Output 2 self-contained atomic sub_queries, one per entity, asking for the same attribute.
-   b. 'expand_query' (Query2doc): the query is a short telegraphic keyword query without a full question structure. In rewritten_text, write a passage that answers the given query (3-4 factual sentences): it will be concatenated to the original query to add relevant terms for retrieval.
-   c. 'rewrite_query' (Rewrite-Retrieve-Read): the query is conversational, noisy, or ambiguous/under-specified. In rewritten_text, write ONE concise search-engine query that removes filler, keeps every named entity, and makes the most likely interpretation explicit.
-   d. 'keep_query_unchanged': the query is already a well-formed atomic question or a sequential multi-hop bridge question (the Planner solves bridge hops step by step: do NOT decompose them). Use sub_queries=[] and rewritten_text=''.
-3. Leave sub_queries=[] unless you choose 'decompose_query', and rewritten_text='' unless you choose 'expand_query' or 'rewrite_query'.
-
-EXAMPLES:
-- "Were Pablo Picasso and Henri Matisse of the same nationality?" -> decompose_query, sub_queries=["What is the nationality of Pablo Picasso?", "What is the nationality of Henri Matisse?"]
-- "symptoms low blood sugar" -> expand_query, rewritten_text="Low blood sugar (hypoglycemia) occurs when blood glucose drops below normal levels. Common symptoms include shakiness, sweating, dizziness, hunger, irritability and confusion. Severe cases can cause seizures or loss of consciousness."
-- "hey quick question, the guy who painted the melting clocks, where was he from?" -> rewrite_query, rewritten_text="nationality of the painter of the melting clocks painting The Persistence of Memory"
-- "who won the world cup" -> rewrite_query, rewritten_text="winner of the most recent FIFA World Cup"
-- "In which city was the author of the novel The Name of the Rose born?" -> keep_query_unchanged
+1. EXACT ENTITY PRESERVATION: Copy EVERY proper noun, person name, place name, and work title verbatim from the Current Sub-Query. NEVER invent or substitute unrelated entities!
+2. Choose exactly ONE tool per sub-query, based on the query FORM (and the Validator category in feedback if provided):
+   a. 'decompose_query' (Least-to-Most): ONLY when the query explicitly compares TWO named entities (e.g. "Were [Entity A] and [Entity B] of the same [property]?", "Are [Entity A] and [Entity B] both [property]?", "Who is older, [Entity A] or [Entity B]?"). Output exactly 2 atomic sub_queries, one for [Entity A] and one for [Entity B].
+   b. 'expand_query' (Query2doc): when the query is a short telegraphic keyword search (no full question grammar). In rewritten_text, write a concise factual pseudo-passage (3-4 sentences) answering the query to supply retrieval terms.
+   c. 'rewrite_query' (Rewrite-Retrieve-Read): when the query has conversational noise/filler OR is ambiguous/under-specified. In rewritten_text, write ONE concise explicit search-engine query keeping all original named entities.
+   d. 'keep_query_unchanged': when the query is already a well-formed single-entity, descriptive, or sequential multi-hop bridge question. Use sub_queries=[] and rewritten_text=''.
+3. Leave sub_queries=[] unless tool_name='decompose_query', and rewritten_text='' unless tool_name is 'expand_query' or 'rewrite_query'.
 
 Return a single JSON object conforming strictly to the RefinerDecision schema."""
 
@@ -190,22 +183,13 @@ Issue your RefinerDecision JSON."""
         decision: Optional[RefinerDecision] = None
         content_resp = ""
         try:
-            refiner_msgs = [
-                SystemMessage(content=system_prompt),
-                HumanMessage(content="Global Original Query: 'Were Pablo Picasso and Henri Matisse of the same nationality?'\nCurrent Sub-Query to refine: 'Were Pablo Picasso and Henri Matisse of the same nationality?'\n\nIssue your RefinerDecision JSON."),
-                AIMessage(content='{"reflection": "Comparative query checking a shared attribute of two independent people.", "reasoning": "Apply Least-to-Most decomposition into two atomic sub-queries preserving exact names.", "tool_name": "decompose_query", "sub_queries": ["What is the nationality of Pablo Picasso?", "What is the nationality of Henri Matisse?"], "rewritten_text": ""}'),
-                HumanMessage(content="Global Original Query: 'symptoms low blood sugar'\nCurrent Sub-Query to refine: 'symptoms low blood sugar'\n\nIssue your RefinerDecision JSON."),
-                AIMessage(content='{"reflection": "Very short telegraphic keyword query.", "reasoning": "Apply Query2doc to generate a short factual pseudo-passage adding relevant retrieval terms.", "tool_name": "expand_query", "sub_queries": [], "rewritten_text": "Low blood sugar (hypoglycemia) happens when blood glucose falls below normal levels. Common symptoms include shakiness, sweating, dizziness, hunger, irritability and confusion."}'),
-                HumanMessage(content="Global Original Query: 'who won the world cup'\nCurrent Sub-Query to refine: 'who won the world cup'\n\nIssue your RefinerDecision JSON."),
-                AIMessage(content='{"reflection": "Ambiguous query missing sport and edition.", "reasoning": "Apply Rewrite-Retrieve-Read to turn it into an explicit search-engine query.", "tool_name": "rewrite_query", "sub_queries": [], "rewritten_text": "winner of the most recent FIFA World Cup"}'),
-                HumanMessage(content="Global Original Query: 'In which city was the author of the novel The Name of the Rose born?'\nCurrent Sub-Query to refine: 'In which city was the author of the novel The Name of the Rose born?'\n\nIssue your RefinerDecision JSON."),
-                AIMessage(content='{"reflection": "Well-formed sequential bridge question.", "reasoning": "Keep unchanged so the ReAct Planner can resolve the hops sequentially.", "tool_name": "keep_query_unchanged", "sub_queries": [], "rewritten_text": ""}'),
-                HumanMessage(content=user_prompt),
-            ]
             decision, content_resp = invoke_structured_json(
                 llm,
                 RefinerDecision,
-                refiner_msgs,
+                [
+                    SystemMessage(content=system_prompt),
+                    HumanMessage(content=user_prompt),
+                ],
             )
         except Exception as e:
             print(f"[REFINER ERROR] Errore inferenza per la sub-query: {e}")
@@ -261,6 +245,15 @@ Issue your RefinerDecision JSON."""
             if (not cleaned_subs or len(cleaned_subs) < 2 or still_composite or missing_expected_entity) and heuristic_subs:
                 print("   [REFINER] Verifica preservazione entità Least-to-Most: ripristino sotto-query atomiche esatte.")
                 cleaned_subs = heuristic_subs
+
+            # Guardrail anti-allucinazione: verifica che le sotto-query condividano almeno il 20% dei termini di contenuto della query originale
+            q_stop = {"what", "who", "where", "when", "why", "how", "are", "were", "was", "is", "the", "and", "for", "from", "with", "that", "this", "which", "same", "both", "have", "has", "does", "did"}
+            orig_content = {w for w in re.findall(r"[a-zA-ZÀ-ÖØ-öø-ÿ0-9]{3,}", q.lower()) if w not in q_stop}
+            subs_content = {w for w in re.findall(r"[a-zA-ZÀ-ÖØ-öø-ÿ0-9]{3,}", " ".join(cleaned_subs).lower()) if w not in q_stop}
+            overlap_ratio = (len(orig_content & subs_content) / len(orig_content)) if orig_content else 1.0
+            if cleaned_subs and overlap_ratio < 0.2:
+                print(f"   [REFINER] Guardrail anti-allucinazione: sotto-query fuori tema (overlap={overlap_ratio:.2f}), mantengo query originale.")
+                cleaned_subs = []
 
             if cleaned_subs:
                 invoked_subs = decompose_query.invoke({

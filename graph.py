@@ -24,8 +24,8 @@ REPO_ROOT = os.path.dirname(os.path.abspath(__file__))
 LOCAL_DIR = os.getenv("LLM_LOCAL_DIR", os.path.join(REPO_ROOT, "models"))
 LOCAL_PATH = os.path.join(LOCAL_DIR, DEFAULT_FILENAME)
 
-# Temperatura impostata a 0.3 per favorire migliore flessibilità generativa e recupero da errori
-DEFAULT_TEMPERATURE = float(os.getenv("TEMPERATURE", "0.3"))
+# Temperatura impostata a 0.1 per massimizzare coerenza fattuale e stabilità JSON GBNF su 12B
+DEFAULT_TEMPERATURE = float(os.getenv("TEMPERATURE", "0.1"))
 
 _cached_llm = None
 
@@ -99,17 +99,17 @@ def _preload_cuda_libraries():
     if new_parts:
         os.environ["LD_LIBRARY_PATH"] = ":".join(new_parts) + (":" + existing_ld if existing_ld else "")
 
+    # Carica solo la famiglia CUDA coerente (evita di caricare sia .so.13 sia .so.12 nello stesso spazio globale)
+    has_cu13 = any(os.path.exists(os.path.join(d, "libcudart.so.13")) for d in valid_dirs)
+    cuda_major = "13" if has_cu13 else "12"
     targets = [
         "libcuda.so.1",
         "libcuda.so",
-        "libcublasLt.so.13",
-        "libcublasLt.so.12",
+        f"libcublasLt.so.{cuda_major}",
         "libcublasLt.so",
-        "libcublas.so.13",
-        "libcublas.so.12",
+        f"libcublas.so.{cuda_major}",
         "libcublas.so",
-        "libcudart.so.13",
-        "libcudart.so.12",
+        f"libcudart.so.{cuda_major}",
         "libcudart.so",
         "libnvidia-ml.so.1",
         "libnvidia-ml.so",
