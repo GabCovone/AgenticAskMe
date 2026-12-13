@@ -44,6 +44,8 @@ def _preload_cuda_libraries():
         "/usr/lib64-nvidia",
         "/usr/local/cuda/compat",
         "/usr/local/cuda/lib64",
+        "/usr/local/cuda-13/lib64",
+        "/usr/local/cuda-13/compat",
         "/usr/local/cuda-12/lib64",
         "/usr/local/cuda-12/compat",
         "/usr/lib/x86_64-linux-gnu",
@@ -100,10 +102,13 @@ def _preload_cuda_libraries():
     targets = [
         "libcuda.so.1",
         "libcuda.so",
+        "libcublasLt.so.13",
         "libcublasLt.so.12",
         "libcublasLt.so",
+        "libcublas.so.13",
         "libcublas.so.12",
         "libcublas.so",
+        "libcudart.so.13",
         "libcudart.so.12",
         "libcudart.so",
         "libnvidia-ml.so.1",
@@ -180,9 +185,18 @@ def get_llama_model(model_path: Optional[str] = None, temperature: float = DEFAU
 
     print(f"[INIT] Caricamento del modello GGUF in memoria da {valid_target_path} (temperature={temperature})...")
     try:
+        import llama_cpp
+        gpu_supported = bool(llama_cpp.llama_supports_gpu_offload())
+        print(f"[INIT] llama-cpp-python {getattr(llama_cpp, '__version__', '?')} | GPU offload supportato: {gpu_supported}")
+        if not gpu_supported:
+            print("[INIT WARNING] ATTENZIONE: llama-cpp-python risulta compilato SOLO CPU (GPU offload = False)!")
+            print("[INIT WARNING] Esegui la Cella 1 (wheel precompilato cu130/cu124 con --only-binary) e poi Runtime -> Riavvia sessione.")
+
         from langchain_community.chat_models import ChatLlamaCpp
         last_error = None
         for gpu_layers, ctx_len in [(-1, 8192), (33, 8192), (0, 4096)]:
+            if not gpu_supported and gpu_layers != 0:
+                continue
             tier_name = (
                 "GPU Completo (n_gpu_layers=-1)" if gpu_layers == -1
                 else (f"GPU Parziale (n_gpu_layers={gpu_layers})" if gpu_layers > 0 else "CPU Fallback (n_gpu_layers=0)")
