@@ -207,15 +207,19 @@ def evaluate_with_llm_judge(
 
     judge_system = (
         "You are a strict, impartial Question Answering Evaluation Judge.\n"
-        "Decide whether the PREDICTED ANSWER is semantically equivalent to at least one GOLD ANSWER for the given QUESTION.\n\n"
+        "Decide whether the PREDICTED ANSWER is semantically equivalent to AT LEAST ONE GOLD ANSWER in the list for the given QUESTION.\n\n"
         "RULES:\n"
-        "1. Mark is_equivalent=true if the predicted answer conveys the exact same factual answer as a gold answer, "
-        "even with different wording, full-sentence phrasing, unit formatting, or extra true context "
+        "1. MULTIPLE GOLD ANSWERS ARE ALTERNATIVES (OR, NOT AND): If GOLD ANSWER(S) lists multiple valid answers, "
+        "matching ANY ONE of them is sufficient for is_equivalent=true (do NOT require matching all of them).\n"
+        "2. Mark is_equivalent=true if the predicted answer conveys the same core factual answer as at least one gold answer, "
+        "even with different wording, full-sentence phrasing, unit formatting, minor honorific/suffix omissions (e.g. 'DSC'), "
+        "a tight numeric range containing the gold number(s) (e.g. '4 to 5 seconds' when gold includes 'four' or 'five'), "
+        "or extra true context that explicitly contains a gold answer "
         "(e.g. 'The arena can seat 3,677 people.' vs '3,677 seated' -> true; 'about $15,000/yr' vs 'Approximately $15,000 per year.' -> true).\n"
-        "2. Mark is_equivalent=false if the predicted answer names a different entity, person, role/title, or number, "
-        "contradicts the gold answer, or gives only a broader/different location when the gold requires a specific neighborhood or place "
-        "(e.g. 'Manhattan, New York City' when gold is 'Greenwich Village, New York City' -> false).\n"
-        "3. Return a single JSON object strictly matching the JudgeVerdict schema."
+        "3. Mark is_equivalent=false if the predicted answer names a different entity, person, role/title, or incompatible number, "
+        "contradicts the gold answer, refuses to answer, or gives ONLY a broader/different location when the gold requires a specific town or neighborhood "
+        "(e.g. 'Manhattan, New York City' when gold is 'Greenwich Village, New York City', or 'New Zealand' when gold requires 'Queenstown' -> false).\n"
+        "4. Return a single JSON object strictly matching the JudgeVerdict schema."
     )
     gold_block = "\n".join(f"- {g}" for g in golds[:6])
     judge_user = (
@@ -613,6 +617,37 @@ def get_benchmark_counts(db_path: Optional[str] = None) -> Dict[str, Dict[str, i
         bucket[key] += c
         bucket["total"] += c
     return out
+
+
+def clear_benchmark_history(
+    benchmark_name: str,
+    mode: Optional[str] = None,
+    db_path: Optional[str] = None,
+) -> int:
+    """Elimina selettivamente le righe di un singolo benchmark (e opzionalmente di una sola modalita') senza toccare gli altri."""
+    db_path = db_path or DB_PATH
+    init_history_db(db_path)
+    bench_clean = str(benchmark_name or "").strip().upper()
+    if not bench_clean:
+        return 0
+    with _DB_LOCK:
+        conn = sqlite3.connect(db_path, timeout=30.0)
+        cursor = conn.cursor()
+        if mode:
+            mode_clean = "baseline" if str(mode).lower() in ("baseline", "local", "local_only", "kb_only") else "full"
+            cursor.execute(
+                "DELETE FROM query_runs WHERE UPPER(COALESCE(benchmark_name, 'HOTPOTQA')) = ? AND LOWER(system_mode) = ?",
+                (bench_clean, mode_clean),
+            )
+        else:
+            cursor.execute(
+                "DELETE FROM query_runs WHERE UPPER(COALESCE(benchmark_name, 'HOTPOTQA')) = ?",
+                (bench_clean,),
+            )
+        deleted = cursor.rowcount
+        conn.commit()
+        conn.close()
+    return deleted
 
 
 def seed_benchmark_runs(force_reseed: bool = False, db_path: Optional[str] = None) -> None:

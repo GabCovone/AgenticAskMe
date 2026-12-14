@@ -595,7 +595,9 @@ _Q2D_STOPWORDS = {
     "those", "when", "where", "while", "what", "who", "whom", "whose", "how", "why", "can", "could",
     "would", "should", "will", "may", "might", "about", "after", "before", "between", "during", "over",
     "under", "most", "more", "many", "some", "other", "its", "his", "her", "them", "very", "often",
-    "usually", "generally", "typically", "include", "includes", "including", "known", "called",
+    "usually", "generally", "typically", "typical", "include", "includes", "including", "known", "called",
+    "please", "provide", "explain", "explanation", "find", "describe", "question", "answer", "information",
+    "regarding", "concerning", "tell", "give", "given", "context", "word", "phrase", "factors", "determine",
 }
 
 
@@ -607,21 +609,29 @@ def split_query2doc(query: str) -> Tuple[str, str]:
     return (query or "").strip(), ""
 
 
-def build_query2doc_search_query(base: str, pseudo_doc: str, target: str = "web", n_repeat: int = 5, max_terms: int = 6) -> str:
+def build_query2doc_search_query(base: str, pseudo_doc: str, target: str = "web", n_repeat: int = 5, max_terms: int = 4) -> str:
     """
     Costruisce la query espansa q+ secondo Query2doc:
     - target='sparse' (BM25): q+ = concat({q} x n, d') con n=5, come nell'Eq. (1) del paper.
     - target='web' (Wikipedia API / motore di ricerca): una query di 100+ parole degrada i motori web,
-      quindi si concatena a q solo un numero limitato di termini salienti di d' non gia' presenti in q.
+      quindi si concatena a q solo un numero limitato di termini salienti dalle frasi dichiarative di d'.
     """
     if not pseudo_doc:
         return base
+    # Scarta eventuali frasi interrogative o meta-istruzioni se l'LLM ha riformulato come domanda invece di pseudo-documento
+    declarative_parts = [
+        s.strip() for s in re.split(r"(?<=[.!?])\s+", pseudo_doc.strip())
+        if s.strip() and not s.strip().endswith("?")
+    ]
+    clean_pseudo = " ".join(declarative_parts).strip()
     if target == "sparse":
-        return " ".join([base] * n_repeat + [pseudo_doc])
+        return " ".join([base] * n_repeat + ([clean_pseudo] if clean_pseudo else [pseudo_doc]))
+    if not clean_pseudo:
+        return base
     base_tokens = {w.lower() for w in re.findall(r"\w+", base)}
     terms: List[str] = []
     counts: Dict[str, int] = {}
-    for w in re.findall(r"[A-Za-zÀ-ÖØ-öø-ÿ][\w'-]{3,}", pseudo_doc):
+    for w in re.findall(r"[A-Za-zÀ-ÖØ-öø-ÿ][\w'-]{3,}", clean_pseudo):
         wl = w.lower()
         if wl in _Q2D_STOPWORDS or wl in base_tokens:
             continue
@@ -774,13 +784,6 @@ def planner_node(state: GraphState, llm) -> dict:
     MAX_STEPS_PER_QUERY = 4
     intermediate_answers: List[str] = []
 
-    seed_entities = [
-        "scott derrickson", "ed wood", "doctor strange", "alan turing", "albert einstein",
-        "isaac newton", "rowling", "harry potter", "marie curie", "christopher nolan",
-        "inception", "geoffrey hinton", "yann lecun", "artificial intelligence", "agentic ai",
-        "retrieval-augmented generation", "information retrieval", "large language model", "transformer"
-    ]
-
     # --- FASE A: RETRIEVAL ADATTIVO E MULTI-HOP (REACT + IRCOT) ---
     for i, raw_query in enumerate(queries):
         # Query2doc: separa la query originale dallo pseudo-documento generato dal Refiner.
@@ -790,15 +793,15 @@ def planner_node(state: GraphState, llm) -> dict:
         if pseudo_doc:
             print(f"   [PLANNER] [Query2doc] Pseudo-documento disponibile per l'espansione ({len(pseudo_doc.split())} parole).")
         step_context = ""
-        has_seed = any(se in query.lower() for se in seed_entities)
 
         # 1. ADAPTIVE-RAG: Scelta strategia e sorgente con schema GBNF
         print("[PLANNER] [Adaptive-RAG] Valutazione della strategia e della fonte (Local KB vs Web)...")
         strategy_system = """You are a Strategic Retrieval Planner implementing Adaptive-RAG (Jeong et al., 2024).
-Classify the sub-query to choose the execution strategy and retrieval source:
-- 'local_kb': ONLY for questions directly about the 29 local seed topics (Scott Derrickson, Ed Wood, Doctor Strange, Alan Turing, Einstein, Newton, Rowling, Curie, Nolan, AI/CS).
-- 'web': For ALL other people, bands, films, albums, books, venues, buildings, or external facts.
-- 'single_retrieval': ONLY for simple single-entity atomic questions (e.g. 'When was X born?', 'What is the nationality of X?').
+Classify the sub-query to choose the execution strategy and optimal retrieval source:
+- 'local_kb': Use the fast local BM25 Knowledge Base (indexed Wikipedia articles and benchmark passages) when a concise encyclopedic or passage-level lookup is likely covered locally.
+- 'both': Hybrid search combining the local Knowledge Base AND live Web/Wikipedia (RECOMMENDED when unsure whether the topic is indexed locally, or for thorough factual/definitional coverage).
+- 'web': Use live English Wikipedia + Web Search directly for specialized multi-hop bridge entities or current external facts unlikely to be in the local index.
+- 'single_retrieval': ONLY for simple single-entity atomic or direct definition questions (e.g. 'When was X born?', 'What is the nationality of X?').
 - 'multi_step': For bridge or multi-hop questions where an intermediate entity (e.g. director, actor, arena, group) must be discovered first.
 
 Preserve all exact entity names, quotes, and codes in search_term. Return valid AdaptiveStrategy JSON."""
@@ -811,7 +814,7 @@ Prior Context:
 Return your AdaptiveStrategy JSON."""
 
         strategy = "single_retrieval" if len(queries) > 1 else "multi_step"
-        retrieval_source = "local_kb" if has_seed else "web"
+        retrieval_source = "both"
         search_term = query
 
         try:
@@ -826,9 +829,8 @@ Return your AdaptiveStrategy JSON."""
             if strat_obj is not None:
                 if isinstance(strat_obj.strategy, str):
                     strategy = strat_obj.strategy
-                if isinstance(strat_obj.retrieval_source, str):
-                    src = strat_obj.retrieval_source
-                    retrieval_source = "web" if (src == "local_kb" and not has_seed) else src
+                if isinstance(strat_obj.retrieval_source, str) and strat_obj.retrieval_source in ("local_kb", "web", "both"):
+                    retrieval_source = strat_obj.retrieval_source
                 if isinstance(strat_obj.search_term, str) and strat_obj.search_term.strip():
                     search_term = strat_obj.search_term.strip()
                 print(f"   [Adaptive-RAG Reasoning]: {strat_obj.reasoning[:140]}")
@@ -867,14 +869,22 @@ Return your AdaptiveStrategy JSON."""
                     print("      [BASELINE ACTIVE] Retrieval vincolato esclusivamente alla Knowledge Base locale.")
                     tool_result = local_kb_search.invoke({"query": hop0_local})
                 else:
+                    local_res = ""
+                    web_res = ""
                     if retrieval_source in ("local_kb", "both"):
-                        tool_result = local_kb_search.invoke({"query": hop0_local})
-                    if retrieval_source in ("web", "both") or "Nessun risultato rilevante" in tool_result:
-                        if tool_result and "Nessun risultato rilevante" in tool_result:
+                        local_res = local_kb_search.invoke({"query": hop0_local})
+                    no_local_match = (not local_res) or ("Nessun risultato rilevante" in local_res)
+                    if retrieval_source in ("web", "both") or no_local_match:
+                        if retrieval_source == "local_kb" and no_local_match:
                             print("      [PLANNER] Nessun match locale. Fallback automatico su Web Search...")
-                            tool_result = ""
                         web_res = web_search.invoke({"query": hop0_web})
-                        tool_result = f"{tool_result}\n{web_res}".strip() if tool_result else web_res
+                    if not no_local_match and web_res and "Nessun risultato" not in web_res:
+                        # Fusione bilanciata Hybrid RAG (Local KB + Live Web)
+                        tool_result = f"{local_res[:1250]}\n\n{web_res[:1150]}".strip()
+                    elif not no_local_match:
+                        tool_result = local_res
+                    else:
+                        tool_result = web_res
 
                 tool_result = tool_result[:2400]
                 preview = tool_result[:160].replace("\n", " ") + "..."
@@ -896,8 +906,8 @@ Return your AdaptiveStrategy JSON."""
                 react_system = f"""You are an investigative multi-hop retrieval agent implementing ReAct (Yao et al., 2022) and IRCoT (Trivedi et al., 2022).
 
 AVAILABLE ACTIONS in `action`:
-- 'local_kb_search': ONLY for the 29 local seed topics (Scott Derrickson, Ed Wood, Doctor Strange, Alan Turing, AI/CS).
-- 'web_search': Searches full English Wikipedia and live Web. Use for ALL films, bands, albums, books, venues, people, and external facts.
+- 'local_kb_search': Searches the indexed local BM25 Knowledge Base (Wikipedia articles and curated benchmark passages). Fast and grounded; falls back to web automatically if empty.
+- 'web_search': Searches live English Wikipedia and Web. Use for multi-hop bridge entities, follow-up hops, or facts missing from the local Knowledge Base.
 - 'final_answer': Choose ONLY AFTER you have retrieved explicit evidence answering EVERY hop of the sub-query!
 
 MULTI-HOP BRIDGE RULE:
@@ -932,7 +942,7 @@ Return a single JSON object conforming strictly to the ReActStep schema."""
                         if attempt == 0:
                             step_obj = ReActStep(
                                 thought="Executing initial retrieval for sub-query anchors.",
-                                action="local_kb_search" if has_seed else "web_search",
+                                action="local_kb_search" if retrieval_source == "local_kb" else "web_search",
                                 action_input=effective_hop0_query,
                             )
                         else:
@@ -944,7 +954,7 @@ Return a single JSON object conforming strictly to the ReActStep schema."""
                     if step_obj.action == "final_answer" and attempt == 0 and not step_context:
                         step_obj = ReActStep(
                             thought=step_obj.thought,
-                            action="local_kb_search" if has_seed else "web_search",
+                            action="local_kb_search" if retrieval_source == "local_kb" else "web_search",
                             action_input=effective_hop0_query,
                         )
 
@@ -979,12 +989,21 @@ Return a single JSON object conforming strictly to the ReActStep schema."""
                     if effective_mode == "baseline":
                         print(f"      [ReAct Action (Baseline Mode)]: local_kb_search vincolato -> '{s_query}'")
                         t_res = local_kb_search.invoke({"query": local_q})
-                    elif step_obj.action == "local_kb_search" and has_seed:
+                    elif step_obj.action == "local_kb_search":
                         print(f"      [ReAct Action]: local_kb_search -> '{s_query}'")
                         t_res = local_kb_search.invoke({"query": local_q})
                         if "Nessun risultato rilevante" in t_res:
                             print("         [PLANNER] Nessun match locale. Fallback automatico su web_search...")
                             t_res = web_search.invoke({"query": web_q})
+                    elif attempt == 0 and retrieval_source == "both":
+                        # Modalita' ibrida 'both' scelta da Adaptive-RAG: interroga sia KB locale che Web al primo hop
+                        print(f"      [ReAct Action (Hybrid BOTH)]: local_kb_search + web_search -> '{web_q}'")
+                        local_res = local_kb_search.invoke({"query": local_q})
+                        web_res = web_search.invoke({"query": web_q})
+                        if local_res and "Nessun risultato rilevante" not in local_res:
+                            t_res = f"{local_res[:1100]}\n\n{web_res[:1100]}".strip()
+                        else:
+                            t_res = web_res
                     else:
                         print(f"      [ReAct Action]: web_search -> '{web_q}'")
                         t_res = web_search.invoke({"query": web_q})

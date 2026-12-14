@@ -185,7 +185,8 @@ EVALUATION RULES:
    - False if the answer answers with the wrong type of entity (e.g. returns a person's name when asked for a government position or title), repeats the question circularly, or hallucinates facts not in the evidence.
 3. next_action:
    - 'finish' when is_query_answered is True.
-   - 'route_to_planning' when critical evidence is missing, the answer is the wrong entity type, or unsupported.
+   - 'route_to_refinement' when is_context_relevant is False (retrieval returned off-topic or wrong-homonym documents due to an ambiguous, noisy, misspelled, or under-specified query) AND Refinement Count = 0, so the Refiner can rewrite and disambiguate the query before searching again.
+   - 'route_to_planning' when the retrieved context is relevant to the right entities (IsRel=True) but specific facts are still missing or the answer is unsupported, OR when Refinement Count > 0.
 
 Return a single JSON object conforming strictly to the ValidatorDecision schema."""
     else:
@@ -202,11 +203,14 @@ Check rules 1, 2, 3 FIRST before rule 4!
    - "Who is older / younger / taller / larger, [Entity A] or [Entity B]?"
    CRITICAL: A comparison of two named entities is ALWAYS 'comparative_two_entities', NEVER 'bridge_or_factual'!
 2. 'telegraphic_keywords' -> 'route_to_refinement':
-   A short keyword-only search string (2-6 words) with NO full question grammar (e.g. "[topic] [attribute] average").
+   A short keyword-only or fragment search string (typically 2-6 words) with NO full question grammar or missing main verb (e.g. "[topic] [attribute] average", "[concept] definition", "[role] of [character] in [work]").
 3. 'noisy_or_ambiguous' -> 'route_to_refinement':
-   Contains conversational filler/chit-chat OR is under-specified/ambiguous because key context (year, season, edition, sport, version) is missing.
+   Choose this when the query benefits from rewriting/disambiguation before retrieval for ANY of these reasons:
+   - Typos, broken/missing grammar (e.g. omitted verb like "Who the [role] on [work]?" or topic-first fragment like "[Work] how many [items]...?"), or unexpanded acronyms/abbreviations.
+   - Conversational filler or chit-chat (e.g. "Hey, could you please tell me...").
+   - Ambiguous or under-specified references that can match multiple distinct entities, franchises, editions, sports, versions, or time periods (e.g. "who is the current [office]?", "who won [show] [N]?" without country/edition, homonymous team/work names, or open questions missing the specific type/version).
 4. 'bridge_or_factual' -> 'route_to_planning':
-   ONLY when rules 1, 2, 3 do NOT apply: a well-formed single-target factual question, descriptive identification question, or sequential multi-hop bridge question (e.g. "What [position] was held by the [person] who [acted] in [Work]?").
+   ONLY when rules 1, 2, 3 do NOT apply: a clean, grammatically complete, unambiguous single-target factual question, descriptive identification question, or sequential multi-hop bridge question with explicit entity names and context (e.g. "What [position] was held by the [person] who [acted] in the [work] [Title]?").
 5. 'already_refined' -> 'route_to_planning':
    USE THIS ONLY WHEN Refinement Count > 0 (NEVER when Refinement Count = 0!).
 
@@ -236,6 +240,8 @@ RETRIEVED EVIDENCE:
 
 PROPOSED FINAL ANSWER:
 {final_answer}
+
+Metrics: Refinement Count={num_ref}/{MAX_REFINEMENT}, Planning Count={num_plan}/{MAX_PLANNING}
 
 Verify strict factual support and issue your ValidatorDecision JSON."""
 
@@ -348,10 +354,16 @@ Verify strict factual support and issue your ValidatorDecision JSON."""
                     is_echoed_stage_name = True
 
             if not is_substantive or not has_evidence:
-                print("      [SELF-RAG GROUNDING CHECK] Risposta elusiva, interrogativa o priva di evidenze. Reindirizzo al Planner.")
-                decision_obj.is_query_answered = False
-                decision_obj.feedback = "Previous answer was empty, interrogative, or lacked retrieved evidence. Retrieve missing facts via web_search."
-                act = "route_to_planning"
+                if act == "route_to_refinement" and num_ref == 0 and not decision_obj.is_context_relevant:
+                    print("      [SELF-RAG GROUNDING CHECK] Retrieval fuori tema/privo di evidenze con Ref=0: mantengo route_to_refinement.")
+                    decision_obj.is_query_answered = False
+                    if not decision_obj.feedback:
+                        decision_obj.feedback = "Retrieved documents were off-topic or missing evidence. Rewrite and disambiguate the query."
+                else:
+                    print("      [SELF-RAG GROUNDING CHECK] Risposta elusiva, interrogativa o priva di evidenze. Reindirizzo al Planner.")
+                    decision_obj.is_query_answered = False
+                    decision_obj.feedback = "Previous answer was empty, interrogative, or lacked retrieved evidence. Retrieve missing facts via web_search."
+                    act = "route_to_planning"
             elif missing_ents:
                 print(f"      [SELF-RAG GROUNDING CHECK] Evidenze mancanti per entità comparate: {missing_ents}. Reindirizzo al Planner.")
                 decision_obj.is_query_answered = False
@@ -363,15 +375,21 @@ Verify strict factual support and issue your ValidatorDecision JSON."""
                 decision_obj.feedback = f"Answer '{ans_stripped}' merely repeats the stage name. Search for the real identity and name of the person."
                 act = "route_to_planning"
             elif not is_polar_ans and ans_tokens and grounding_ratio == 0.0:
-                print("      [SELF-RAG GROUNDING CHECK] Nessun token della risposta trovato nel contesto recuperato (possibile allucinazione). Reindirizzo al Planner.")
                 decision_obj.is_query_answered = False
-                decision_obj.feedback = f"Proposed answer '{ans_stripped}' is not grounded in retrieved text. Search for explicit supporting evidence."
-                act = "route_to_planning"
+                if act == "route_to_refinement" and num_ref == 0 and not decision_obj.is_context_relevant:
+                    print("      [SELF-RAG GROUNDING CHECK] Risposta non supportata su documenti fuori tema (Ref=0): mantengo route_to_refinement.")
+                else:
+                    print("      [SELF-RAG GROUNDING CHECK] Nessun token della risposta trovato nel contesto recuperato (possibile allucinazione). Reindirizzo al Planner.")
+                    decision_obj.feedback = f"Proposed answer '{ans_stripped}' is not grounded in retrieved text. Search for explicit supporting evidence."
+                    act = "route_to_planning"
             elif not is_polar_ans and not is_choice_q and not novel_ans_tokens:
-                print("      [SELF-RAG GROUNDING CHECK] La risposta ripete solo parole della domanda senza aggiungere l'entità specifica. Reindirizzo al Planner.")
                 decision_obj.is_query_answered = False
-                decision_obj.feedback = f"Answer '{ans_stripped}' only repeats words already in the question. Perform Hop 2 search to find the specific missing entity/location."
-                act = "route_to_planning"
+                if act == "route_to_refinement" and num_ref == 0 and not decision_obj.is_context_relevant:
+                    print("      [SELF-RAG GROUNDING CHECK] Risposta ripetitiva su documenti fuori tema (Ref=0): mantengo route_to_refinement.")
+                else:
+                    print("      [SELF-RAG GROUNDING CHECK] La risposta ripete solo parole della domanda senza aggiungere l'entità specifica. Reindirizzo al Planner.")
+                    decision_obj.feedback = f"Answer '{ans_stripped}' only repeats words already in the question. Perform Hop 2 search to find the specific missing entity/location."
+                    act = "route_to_planning"
             elif is_polar_ans and not missing_ents and has_evidence and decision_obj.is_query_answered and decision_obj.next_action == "finish":
                 print(f"      [SELF-RAG GROUNDING CHECK] Risposta polare verificata con evidenze presenti per entrambe le entità.")
                 decision_obj.is_query_answered = True
@@ -397,8 +415,8 @@ Verify strict factual support and issue your ValidatorDecision JSON."""
                 act = "route_to_planning"
                 print(f"      [ADAPTIVE-RAG ROUTING] Categoria LLM '{decision_obj.query_complexity}': instradamento diretto al Planner.")
 
-        # Guardrail anti-loop: una query già raffinata non torna al Refiner prima di un retrieval
-        elif num_ref > 0 and num_plan == 0 and act != "route_to_planning":
+        # Guardrail anti-loop: dopo un passaggio al Refiner (con final_answer vuota), vai sempre al Planner
+        elif num_ref > 0 and not evaluating_final_synthesis and act != "route_to_planning":
             print("      [POST-REFINEMENT GUARDRAIL] Query già raffinata/decomposta. Instradamento al Planner per il retrieval.")
             act = "route_to_planning"
 
@@ -412,9 +430,14 @@ Verify strict factual support and issue your ValidatorDecision JSON."""
             print("      [SELF-RAG VETO] Risposta non supportata dal contesto (IsSup=False). Reindirizzo al Planner!")
             act = "route_to_planning"
 
-        # 5. Il Refiner opera solo prima del retrieval: dopo un ciclo di planning si torna al Planner (Reflexion)
+        # 5. Feedback loop Self-RAG -> Refiner (Rewrite-Retrieve-Read + Reflexion):
+        # Dopo un ciclo di planning, route_to_refinement e' consentito SOLO una volta (num_ref == 0)
+        # quando il retrieval e' risultato fuori tema e siamo sotto MAX_PLANNING; altrimenti si torna al Planner.
         if act == "route_to_refinement" and num_plan > 0:
-            act = "route_to_planning"
+            if num_ref > 0 or num_plan >= MAX_PLANNING:
+                act = "route_to_planning"
+            else:
+                print("      [SELF-RAG -> REFINER] Retrieval fuori tema/ambiguo: attivo il Refiner per riscrivere/disambiguare la query.")
 
         # 6. Limiti massimi contro loop infiniti
         if act == "route_to_refinement" and num_ref >= MAX_REFINEMENT:

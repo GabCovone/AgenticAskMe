@@ -158,8 +158,8 @@ OPERATIONAL RULES:
 1. EXACT ENTITY PRESERVATION: Copy EVERY proper noun, person name, place name, and work title verbatim from the Current Sub-Query. NEVER invent or substitute unrelated entities!
 2. Choose exactly ONE tool per sub-query, based on the query FORM (and the Validator category in feedback if provided):
    a. 'decompose_query' (Least-to-Most): ONLY when the query explicitly compares TWO named entities (e.g. "Were [Entity A] and [Entity B] of the same [property]?", "Are [Entity A] and [Entity B] both [property]?", "Who is older, [Entity A] or [Entity B]?"). Output exactly 2 atomic sub_queries, one for [Entity A] and one for [Entity B].
-   b. 'expand_query' (Query2doc): when the query is a short telegraphic keyword search (no full question grammar). In rewritten_text, write a concise factual pseudo-passage (3-4 sentences) answering the query to supply retrieval terms.
-   c. 'rewrite_query' (Rewrite-Retrieve-Read): when the query has conversational noise/filler OR is ambiguous/under-specified. In rewritten_text, write ONE concise explicit search-engine query keeping all original named entities.
+   b. 'expand_query' (Query2doc): when the query is a short telegraphic keyword search (no full question grammar). In rewritten_text, write a DECLARATIVE factual pseudo-passage (3-4 informative sentences that directly answer or define the topic using concrete domain terms and synonyms — NEVER write a question ending in '?' and NEVER write meta-instructions like 'Please provide...' or 'Find out...').
+   c. 'rewrite_query' (Rewrite-Retrieve-Read): when the query has typos, broken/incomplete grammar, unexpanded acronyms, conversational noise/filler, OR is ambiguous/under-specified (or when Validator feedback reports off-topic/wrong-homonym retrieval). In rewritten_text, write ONE clean, grammatically complete, explicit search-engine query that fixes typos, expands acronyms, and adds clear disambiguating context (e.g. sport, TV series, country/edition) while preserving all core named entities.
    d. 'keep_query_unchanged': when the query is already a well-formed single-entity, descriptive, or sequential multi-hop bridge question. Use sub_queries=[] and rewritten_text=''.
 3. Leave sub_queries=[] unless tool_name='decompose_query', and rewritten_text='' unless tool_name is 'expand_query' or 'rewrite_query'.
 
@@ -270,11 +270,15 @@ Issue your RefinerDecision JSON."""
 
         elif t_name == "rewrite_query" and decision.rewritten_text.strip():
             rw = clean_subquery_text(decision.rewritten_text)
-            # Guardrail di qualità: impedisci che una riscrittura cancelli entità nominate (virgolettate o con iniziale maiuscola)
+            # Guardrail di qualità: impedisci che una riscrittura cancelli entità nominate (virgolettate o con iniziale maiuscola).
+            # Esclude acronimi brevi tutti maiuscoli / con barra (es. SC/ST, HOH, WW2) così la loro espansione esplicita è consentita.
             quoted_orig = re.findall(r'["\']([^"\']+)["\']', q)
             proper_orig = [
                 w.strip(".,?!;:'\"()") for w in q.split()[1:]
-                if w[:1].isupper() and len(w.strip(".,?!;:'\"()")) >= 2
+                if w[:1].isupper()
+                and len(w.strip(".,?!;:'\"()")) >= 2
+                and not (w.strip(".,?!;:'\"()").isupper() and len(w.strip(".,?!;:'\"()")) <= 5)
+                and "/" not in w
             ]
             missing_proper = [w for w in proper_orig if w.lower() not in rw.lower()]
             if any(qo.lower() not in rw.lower() for qo in quoted_orig) or (proper_orig and len(missing_proper) > len(proper_orig) / 2):
