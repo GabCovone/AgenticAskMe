@@ -222,8 +222,13 @@ def _check_server_health(port: int = 8000, timeout: float = 1.5) -> bool:
 
 
 def is_continuous_batching_active(port: int = 8000) -> bool:
-    """Restituisce True se `llama-server` con continuous batching è attivo."""
-    return bool(os.getenv("LLAMA_SERVER_URL")) or _check_server_health(port=port)
+    """Restituisce True solo se `llama-server` risponde davvero su /health."""
+    if _check_server_health(port=port):
+        return True
+    server_url = os.getenv("LLAMA_SERVER_URL", "")
+    if server_url and "127.0.0.1" not in server_url and "localhost" not in server_url:
+        return True
+    return False
 
 
 def ensure_model_file(model_path: Optional[str] = None) -> str:
@@ -442,13 +447,27 @@ def get_llama_model(model_path: Optional[str] = None, temperature: float = DEFAU
     """
     global _cached_llm
     if _cached_llm is not None:
-        return _cached_llm
+        if getattr(_cached_llm, "is_thread_safe_http", False):
+            if _check_server_health(port=8000):
+                return _cached_llm
+            print("[INIT WARNING] llama-server su porta 8000 non risponde piu' (crash o arresto). Rimuovo client stantio...")
+            _cached_llm = None
+            os.environ.pop("LLAMA_SERVER_URL", None)
+        else:
+            return _cached_llm
 
     server_url = os.getenv("LLAMA_SERVER_URL")
-    if server_url or _check_server_health(port=8000):
+    if _check_server_health(port=8000):
         base_url = server_url or "http://127.0.0.1:8000/v1"
         _cached_llm = LlamaServerChatClient(base_url=base_url, temperature=temperature)
         print(f"[INIT] Connesso a llama-server Continuous Batching su {base_url} (temperature={temperature})!")
+        return _cached_llm
+    if server_url and ("127.0.0.1" in server_url or "localhost" in server_url):
+        print(f"[INIT WARNING] LLAMA_SERVER_URL={server_url} impostata ma il server e' spento! Esegui graph.start_llama_server() (Cella 5) prima dei benchmark.")
+        os.environ.pop("LLAMA_SERVER_URL", None)
+    elif server_url:
+        _cached_llm = LlamaServerChatClient(base_url=server_url, temperature=temperature)
+        print(f"[INIT] Connesso a llama-server remoto su {server_url} (temperature={temperature})!")
         return _cached_llm
 
     _preload_cuda_libraries()
